@@ -1,5 +1,7 @@
 # [PBR] Material Viewer & Blender Pipeline
 
+![[PBR] 재질 뷰어 실행 화면](docs/preview.jpg)
+
 블렌더가 설치되어 있지 않은 PC 환경에서도 로컬 폴더의 PBR 재질(Megascans/Fab 스타일)을 **실시간 3D PBR 뷰어**와 **썸네일 갤러리**로 즉시 확인하고, 필요 시 **BlenderMCP(`127.0.0.1:9877`)** 또는 **헤드리스 Blender(`preview_material.py`)**로 바로 임포트할 수 있는 독립형 애플리케이션입니다.
 
 ## 실행 방법
