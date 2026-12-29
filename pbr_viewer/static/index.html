@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>[PBR] Material Viewer — Principled BSDF Preview</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">[PBR]</span>
+      <h1>재질 뷰어</h1>
+      <span class="sub-badge">Principled BSDF Preview</span>
+    </div>
+
+    <div class="folder-controls">
+      <input id="folderInput" type="text" placeholder="재질 폴더 경로 입력 또는 [폴더 선택] 클릭..." />
+      <button id="pickFolderBtn" class="btn btn-secondary" title="PC 폴더 선택 다이얼로그">폴더 선택</button>
+      <button id="scanBtn" class="btn btn-primary">스캔</button>
+      <button id="sampleBtn" class="btn btn-ghost" title="내장 샘플 PBR 세트 로드">샘플 재질</button>
+    </div>
+
+    <div class="filter-controls">
+      <input id="searchInput" type="search" placeholder="재질 검색..." />
+      <select id="filterSelect" title="맵 필터">
+        <option value="all">전체 재질</option>
+        <option value="complete">완전한 PBR (BC+RGH+NRM)</option>
+        <option value="partial">부분 맵 / 경고 있음</option>
+      </select>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left: Fab / Megascans style Gallery -->
+    <section class="gallery-pane">
+      <div class="pane-header">
+        <span>재질 라이브러리</span>
+        <span id="galleryCount" class="count-pill">0</span>
+      </div>
+      <div id="galleryGrid" class="gallery-grid">
+        <div class="empty-state">폴더를 선택하거나 [샘플 재질]을 눌러 시작하세요.</div>
+      </div>
+    </section>
+
+    <!-- Center: Blender Viewport style 3D Preview -->
+    <section class="viewport-pane">
+      <div class="viewport-toolbar">
+        <div class="tool-group" id="meshSelector">
+          <button class="tool-btn active" data-mesh="shaderball">Shader Ball</button>
+          <button class="tool-btn" data-mesh="sphere">Sphere</button>
+          <button class="tool-btn" data-mesh="plane">Plane (Tile)</button>
+          <button class="tool-btn" data-mesh="corner">Corner (Wall)</button>
+        </div>
+        <div class="tool-group">
+          <select id="lightPreset" class="tool-select" title="조명 프리셋">
+            <option value="studio">Blender Studio</option>
+            <option value="outdoor">Outdoor Sun</option>
+            <option value="warm">Warm Interior</option>
+          </select>
+          <button id="toggleGridBtn" class="tool-btn active" title="바닥 그리드 토글">Grid</button>
+          <button id="resetCamBtn" class="tool-btn" title="카메라 초기화">Reset</button>
+        </div>
+      </div>
+
+      <div id="viewportContainer" class="viewport-canvas-wrap">
+        <div class="viewport-overlay-top">
+          <div id="vpMatTitle" class="vp-title">선택된 재질 없음</div>
+          <div id="vpMatMeta" class="vp-meta">드래그: 회전 · 휠: 줌 · 우클릭: 이동</div>
+        </div>
+        <div id="vpLoading" class="vp-loading hidden">텍스처 로딩 중...</div>
+      </div>
+    </section>
+
+    <!-- Right: PBR Inspector & Blender MCP Actions -->
+    <aside class="inspector-pane">
+      <div class="pane-header">
+        <span>PBR 인스펙터</span>
+        <span id="prefixBadge" class="prefix-pill">-</span>
+      </div>
+
+      <div class="inspector-scroll">
+        <div class="panel-section">
+          <h3>셰이더 파라미터</h3>
+          <label class="control-row">
+            <span>AO Factor <strong id="aoVal">0.30</strong></span>
+            <input id="aoSlider" type="range" min="0" max="1" step="0.05" value="0.30" />
+          </label>
+          <label class="control-row">
+            <span>Normal Strength <strong id="nrmVal">1.00</strong></span>
+            <input id="nrmSlider" type="range" min="0" max="2.5" step="0.05" value="1.00" />
+          </label>
+          <label class="control-row">
+            <span>UV Tiling <strong id="tileVal">1x</strong></span>
+            <input id="tileSlider" type="range" min="1" max="4" step="1" value="1" />
+          </label>
+
+          <div class="toggle-list">
+            <label class="toggle-item">
+              <input id="flipNormalY" type="checkbox" />
+              <span>Normal Y 반전 (DirectX ↔ OpenGL)</span>
+            </label>
+            <label class="toggle-item">
+              <input id="useBumpAux" type="checkbox" />
+              <span>Bump 보조 연결 (Normal 있을 때)</span>
+            </label>
+            <label class="toggle-item">
+              <input id="useCavity" type="checkbox" />
+              <span>Cavity 맵 적용</span>
+            </label>
+            <label class="toggle-item">
+              <input id="useSpecular" type="checkbox" />
+              <span>Specular 맵 연결 (옵션)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <h3>감지된 PBR 맵</h3>
+          <div id="mapsList" class="maps-list">
+            <div class="muted">재질을 선택하면 맵 분류 결과가 표시됩니다.</div>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <h3>진단 로그 &amp; 보호 규칙</h3>
+          <div id="logsList" class="logs-list">
+            <div class="log-item info">보호 대상: Translucent_Glass_Blue (수정 금지)</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="inspector-footer">
+        <button id="importBlenderBtn" class="btn btn-accent full-width" disabled>
+          임포트 [PBR] 재질 블렌더 추가
+        </button>
+        <button id="viewScriptBtn" class="btn btn-secondary full-width" disabled>
+          bpy 노드 스크립트 보기 / 복사
+        </button>
+        <div id="actionStatus" class="action-status"></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Script Modal -->
+  <div id="scriptModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>생성된 Blender Python (bpy) 스크립트</h2>
+        <button id="closeModalBtn" class="btn btn-ghost">닫기</button>
+      </div>
+      <pre id="scriptCode" class="code-box"></pre>
+      <div class="modal-footer">
+        <button id="copyScriptBtn" class="btn btn-primary">클립보드 복사</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
