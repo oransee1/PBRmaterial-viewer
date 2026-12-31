@@ -357,6 +357,9 @@ class TestPyQtModelTab(unittest.TestCase):
                 self.assertEqual(tab.table.rowCount(), 1)
                 self.assertTrue(tab.add_object_btn.isEnabled())
                 self.assertEqual(tab.current_import_payload()["ext"], ".fbx")
+                self.assertIn("progress_dialog_shown", tab.log_box.toPlainText())
+                self.assertTrue(tab.progress_dialog.isVisible())
+                tab.progress_dialog.close()
         _ = app
 
     def test_app_js_has_dynamic_clipping_and_diagnostics(self) -> None:
