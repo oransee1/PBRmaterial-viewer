@@ -141,6 +141,9 @@ const fillLight = new THREE.DirectionalLight(0xaecbff, 0.7);
 fillLight.position.set(-3.5, 2.0, -2.5);
 scene.add(fillLight);
 
+const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x334155, 0.75);
+scene.add(hemiLight);
+
 const gridHelper = new THREE.GridHelper(12, 24, 0x3f4756, 0x262b35);
 gridHelper.position.y = -1.02;
 scene.add(gridHelper);
@@ -499,22 +502,58 @@ function applyModelWireframe(enabled) {
   });
 }
 
+function frameCameraToBox(box) {
+  if (!box || box.isEmpty()) return;
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+
+  const diag = Math.max(size.length(), 0.5);
+  camera.near = Math.max(0.01, diag * 0.001);
+  camera.far = Math.max(1000, diag * 10);
+  camera.updateProjectionMatrix();
+
+  controls.target.copy(center);
+  controls.maxDistance = Math.max(500, diag * 8);
+  camera.position.set(center.x + diag * 0.85, center.y + diag * 0.6, center.z + diag * 0.85);
+  controls.update();
+
+  const targetGridSpan = Math.max(10, Math.ceil(diag * 1.5));
+  const gridScale = Math.max(1, targetGridSpan / 12);
+  gridHelper.scale.set(gridScale, 1, gridScale);
+}
+
+function isBlackOrEmptyMaterial(mat) {
+  if (!mat) return true;
+  if (!mat.map && mat.color && mat.color.getHex() === 0x000000) return true;
+  return false;
+}
+
 function normalizeLoadedModel(rootObj) {
   const fallbackMat = new THREE.MeshStandardMaterial({
     color: 0x9aa3b2,
-    roughness: 0.65,
-    metalness: 0.1,
+    roughness: 0.7,
+    metalness: 0.05,
+    side: THREE.DoubleSide,
   });
+
+  let meshCount = 0;
+  let vertexCount = 0;
+  const noTex = state.modelTab.selected && !state.modelTab.selected.has_textures && state.modelTab.selected.ext !== ".glb";
 
   rootObj.traverse((node) => {
     if (node.isMesh) {
+      meshCount += 1;
+      const posAttr = node.geometry?.attributes?.position;
+      if (posAttr) vertexCount += posAttr.count;
       node.castShadow = true;
       node.receiveShadow = true;
       if (!node.material) {
         node.material = fallbackMat.clone();
       } else {
         const mats = Array.isArray(node.material) ? node.material : [node.material];
-        node.material = mats.map((m) => (m ? m : fallbackMat.clone()));
+        node.material = mats.map((m) => (noTex && isBlackOrEmptyMaterial(m)) || !m ? fallbackMat.clone() : m);
         if (node.material.length === 1) node.material = node.material[0];
       }
     }
@@ -524,37 +563,39 @@ function normalizeLoadedModel(rootObj) {
   applyModelWireframe(state.modelTab.wireframe);
 
   const box = new THREE.Box3().setFromObject(rootObj);
-  if (!box.isEmpty()) {
-    const size = new THREE.Vector3();
-    const center = new THREE.Vector3();
-    box.getSize(size);
-    box.getCenter(center);
-
-    // Place bottom on grid plane (-1.02) or keep origin-centered horizontally
-    rootObj.position.x -= center.x;
-    rootObj.position.z -= center.z;
-    rootObj.position.y -= box.min.y + 1.02;
-
-    const updatedBox = new THREE.Box3().setFromObject(rootObj);
-    bboxHelper = new THREE.Box3Helper(updatedBox, 0x4f8cff);
-    bboxHelper.visible = state.activeTab === "model" && state.modelTab.showBBox;
-    scene.add(bboxHelper);
-
-    const maxDim = Math.max(size.x, size.y, size.z, 0.5);
-    const updatedCenter = new THREE.Vector3();
-    updatedBox.getCenter(updatedCenter);
-    const dist = maxDim * 1.9;
-    camera.position.set(updatedCenter.x + dist * 0.75, updatedCenter.y + dist * 0.55, updatedCenter.z + dist * 0.75);
-    controls.target.copy(updatedCenter);
-    controls.update();
-
-    state.modelTab.sizeMetersText = `${size.x.toFixed(2)} × ${size.y.toFixed(2)} × ${size.z.toFixed(2)} m`;
-  } else {
+  if (meshCount === 0 || box.isEmpty()) {
     state.modelTab.sizeMetersText = "측정 불가";
+    el.modelSizeVal.textContent = "측정 불가";
+    el.vpMatMeta.textContent = `파싱 결과: meshCount=${meshCount}, vertexCount=${vertexCount} — [오브젝트 추가] 또는 bpy 스크립트 복사 사용`;
+    return;
   }
 
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+
+  // Place bottom on grid plane (-1.02) and center horizontally
+  rootObj.position.x -= center.x;
+  rootObj.position.z -= center.z;
+  rootObj.position.y -= box.min.y + 1.02;
+
+  const updatedBox = new THREE.Box3().setFromObject(rootObj);
+  bboxHelper = new THREE.Box3Helper(updatedBox, 0x4f8cff);
+  bboxHelper.visible = state.activeTab === "model" && state.modelTab.showBBox;
+  scene.add(bboxHelper);
+
+  frameCameraToBox(updatedBox);
+
+  const maxDim = Math.max(size.x, size.y, size.z);
+  state.modelTab.sizeMetersText = `${size.x.toFixed(2)} × ${size.y.toFixed(2)} × ${size.z.toFixed(2)} m`;
   el.modelSizeVal.textContent = state.modelTab.sizeMetersText;
-  el.vpMatMeta.textContent = `${state.modelTab.selected?.ext?.toUpperCase() || ""} · ${state.modelTab.sizeMetersText}`;
+
+  const scaleHint = maxDim > 100 ? " · [INFO] 대형 스케일(>100m, cm 단위 가능성)" : "";
+  if (maxDim > 100) {
+    console.info(`[LARGE_SCALE_FBX] ${state.modelTab.sizeMetersText}`);
+  }
+  el.vpMatMeta.textContent = `${state.modelTab.selected?.ext?.toUpperCase() || ""} · ${state.modelTab.sizeMetersText} · meshes=${meshCount}, verts=${vertexCount}${scaleHint}`;
 }
 
 async function loadModelToViewport(modelAsset) {
@@ -604,7 +645,7 @@ async function loadModelToViewport(modelAsset) {
     }
   } catch (err) {
     console.error("Model load error:", err);
-    el.vpMatMeta.textContent = `미리보기 실패: ${err.message}`;
+    el.vpMatMeta.textContent = `파싱 실패 (meshCount=0): ${err.message} — [오브젝트 추가] 또는 bpy 스크립트 클립보드 복사 사용`;
     appendModelLog(`[WARN] 미리보기 실패: ${err.message}`, true);
   } finally {
     el.vpLoading.classList.add("hidden");
@@ -1120,24 +1161,20 @@ el.toggleGridBtn.addEventListener("click", () => {
 
 el.resetCamBtn.addEventListener("click", () => {
   if (state.activeTab === "material") {
+    camera.near = 0.05;
+    camera.far = 500;
+    camera.updateProjectionMatrix();
+    gridHelper.scale.set(1, 1, 1);
     camera.position.set(2.3, 1.45, 2.5);
     controls.target.set(0, 0.1, 0);
+    controls.update();
   } else if (modelGroup.children.length > 0) {
-    const box = new THREE.Box3().setFromObject(modelGroup);
-    if (!box.isEmpty()) {
-      const size = new THREE.Vector3();
-      const center = new THREE.Vector3();
-      box.getSize(size);
-      box.getCenter(center);
-      const dist = Math.max(size.x, size.y, size.z, 0.5) * 1.9;
-      camera.position.set(center.x + dist * 0.75, center.y + dist * 0.55, center.z + dist * 0.75);
-      controls.target.copy(center);
-    }
+    frameCameraToBox(new THREE.Box3().setFromObject(modelGroup));
   } else {
     camera.position.set(3.2, 2.0, 3.2);
     controls.target.set(0, 0.5, 0);
+    controls.update();
   }
-  controls.update();
 });
 
 el.aoSlider.addEventListener("input", () => {

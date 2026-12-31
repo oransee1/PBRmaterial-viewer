@@ -32,11 +32,12 @@ from PyQt6.QtWidgets import (
 )
 
 try:
-    from PyQt6.QtWebEngineCore import QWebEngineProfile
+    from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
     from PyQt6.QtWebEngineWidgets import QWebEngineView
 
     HAS_WEBENGINE = True
 except ImportError:
+    QWebEnginePage = None
     QWebEngineProfile = None
     QWebEngineView = None
     HAS_WEBENGINE = False
@@ -52,6 +53,24 @@ from pbr_viewer.scanner import ModelAsset, scan_model_tree
 
 MODEL_FILE_FILTER = "3D Models (*.glb *.gltf *.fbx *.obj *.usd *.blend)"
 CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
+
+
+if HAS_WEBENGINE:
+
+    class _ModelWebPage(QWebEnginePage):
+        """Captures [LARGE_SCALE_FBX] console messages from the 3D viewport."""
+
+        def __init__(self, parent: QWidget, on_large_scale) -> None:  # type: ignore[no-untyped-def]
+            super().__init__(parent)
+            self._on_large_scale = on_large_scale
+
+        def javaScriptConsoleMessage(self, level, message: str, lineNumber: int, sourceID: str) -> None:  # type: ignore[override]
+            if "[LARGE_SCALE_FBX]" in message and self._on_large_scale is not None:
+                self._on_large_scale(message.replace("[LARGE_SCALE_FBX]", "").strip())
+            super().javaScriptConsoleMessage(level, message, lineNumber, sourceID)
+
+else:
+    _ModelWebPage = None  # type: ignore[assignment,misc]
 
 
 class BlendConvertWorker(QThread):
@@ -143,7 +162,9 @@ class ModelTabWidget(QWidget):
         center_layout.setContentsMargins(0, 0, 0, 0)
         if HAS_WEBENGINE:
             self.web_view = QWebEngineView()
-            profile = self.web_view.page().profile()
+            page = _ModelWebPage(self.web_view, on_large_scale=self._on_large_scale_detected)
+            self.web_view.setPage(page)
+            profile = page.profile()
             profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
             self.web_view.loadFinished.connect(self._on_web_load_finished)
             self.web_view.setUrl(QUrl(self._viewer_url))
@@ -227,6 +248,7 @@ class ModelTabWidget(QWidget):
         self.ext_combo.currentTextChanged.connect(self._apply_filter)
         self.search_input.textChanged.connect(self._apply_filter)
         self.table.itemSelectionChanged.connect(self._on_row_selected)
+        self.table.cellClicked.connect(lambda _r, _c: self._on_row_selected())
         self.add_object_btn.clicked.connect(self._on_add_object_clicked)
         self.copy_script_btn.clicked.connect(self._on_copy_script_clicked)
 
@@ -337,9 +359,10 @@ class ModelTabWidget(QWidget):
         if not self._filtered:
             self._set_selected(None)
         else:
+            self.table.blockSignals(True)
             self.table.selectRow(0)
-            if self._selected is None:
-                self._set_selected(self._filtered[0])
+            self.table.blockSignals(False)
+            self._set_selected(self._filtered[0])
 
     def _on_row_selected(self) -> None:
         rows = self.table.selectionModel().selectedRows()
@@ -386,6 +409,12 @@ class ModelTabWidget(QWidget):
                 return
         self.lbl_thumb.clear()
         self.lbl_thumb.hide()
+
+    def _on_large_scale_detected(self, dim_text: str) -> None:
+        msg = f"[INFO] 대형 스케일 감지(cm 단위 FBX 가능성: {dim_text}) — Blender 반입 시 m_normalized_1to1 적용"
+        self.append_log(msg)
+        if self._selected is not None:
+            self.lbl_tex.setText(f"{self.lbl_tex.text()} | cm→m 정규화 권장")
 
     def _on_web_load_finished(self, ok: bool) -> None:
         self._web_ready = ok

@@ -349,7 +349,25 @@ class TestPyQtModelTab(unittest.TestCase):
                 self.assertEqual(tab.current_import_payload()["ext"], ".blend")
                 if tab._convert_worker is not None:
                     tab._convert_worker.wait(3000)
+
+                fbx_file = Path(tmp) / "modern_living_room_interior_scene.fbx"
+                fbx_file.write_bytes(b"Kaydara FBX Binary  \x00")
+                tab.path_input.setText(str(fbx_file))
+                tab.scan_current_path()
+                self.assertEqual(tab.table.rowCount(), 1)
+                self.assertTrue(tab.add_object_btn.isEnabled())
+                self.assertEqual(tab.current_import_payload()["ext"], ".fbx")
         _ = app
+
+    def test_app_js_has_dynamic_clipping_and_diagnostics(self) -> None:
+        js = (Path(__file__).resolve().parent.parent / "pbr_viewer" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("frameCameraToBox", js)
+        self.assertIn("Math.max(0.01, diag * 0.001)", js)
+        self.assertIn("Math.max(1000, diag * 10)", js)
+        self.assertIn("THREE.DoubleSide", js)
+        self.assertIn("meshCount", js)
+        self.assertIn("vertexCount", js)
+        self.assertIn("[LARGE_SCALE_FBX]", js)
 
 
 if __name__ == "__main__":
