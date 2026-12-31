@@ -642,3 +642,19 @@ html, body {
   color: var(--text-main);
   word-break: break-word;
 }
+
+/* Embedded PyQt6 Modes (remove duplicate tab bar / viewport-only for Model tab) */
+body.embed-qt .mode-tabs {
+  display: none !important;
+}
+
+body.viewport-only .topbar,
+body.viewport-only .gallery-pane,
+body.viewport-only .inspector-pane {
+  display: none !important;
+}
+
+body.viewport-only .workspace {
+  height: 100vh;
+  grid-template-columns: 1fr;
+}

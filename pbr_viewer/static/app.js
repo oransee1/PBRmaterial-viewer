@@ -1243,5 +1243,32 @@ el.copyScriptBtn.addEventListener("click", async () => {
   setTimeout(() => (el.copyScriptBtn.textContent = "클립보드 복사"), 1500);
 });
 
-// Auto-load sample materials on startup
-scanMaterialFolder("", true);
+// Embedded PyQt6 Bridge API & URL initialization
+window.previewModelFromQt = async (modelAsset) => {
+  if (!modelAsset) return;
+  if (state.activeTab !== "model") switchTab("model");
+  state.modelTab.selected = modelAsset;
+  await loadModelToViewport(modelAsset);
+};
+
+window.clearModelFromQt = () => {
+  state.modelTab.selected = null;
+  clearModelGroup();
+  el.vpMatTitle.textContent = "선택된 모델 없음";
+  el.vpMatMeta.textContent = "드래그: 회전 · 휠: 줌 · 우클릭: 이동";
+};
+
+const urlParams = new URLSearchParams(window.location.search);
+if (urlParams.get("embed") === "qt") {
+  document.body.classList.add("embed-qt");
+}
+if (urlParams.get("viewportOnly") === "1") {
+  document.body.classList.add("viewport-only");
+  resizeViewport();
+}
+if (urlParams.get("tab") === "model") {
+  switchTab("model");
+} else {
+  // Auto-load sample materials on startup in material mode
+  scanMaterialFolder("", true);
+}

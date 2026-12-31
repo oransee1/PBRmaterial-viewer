@@ -262,5 +262,37 @@ class TestLookdevBakeExport(unittest.TestCase):
         compile(sg, "<export_glb>", "exec")
 
 
+class TestPyQtModelTab(unittest.TestCase):
+    def test_model_tab_button_disabled_and_payload(self) -> None:
+        import os
+        import sys
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        import src.model_tab_widget as mtw
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        with patch.object(mtw, "HAS_WEBENGINE", False):
+            tab = mtw.ModelTabWidget()
+            self.assertFalse(tab.add_object_btn.isEnabled())
+            self.assertIsNone(tab.current_import_payload())
+
+            with tempfile.TemporaryDirectory() as tmp:
+                glb = Path(tmp) / "chair.glb"
+                glb.write_bytes(b"glTF\x02\x00\x00\x00")
+                tab.path_input.setText(str(tmp))
+                tab.scan_current_path()
+                self.assertEqual(tab.table.rowCount(), 1)
+                tab.table.selectRow(0)
+                self.assertTrue(tab.add_object_btn.isEnabled())
+                payload = tab.current_import_payload()
+                self.assertIsNotNone(payload)
+                self.assertEqual(payload["collection_name"], "Imported_Assets")
+                self.assertEqual(payload["scale_mode"], "m_normalized_1to1")
+                self.assertTrue(payload["place_at_cursor"])
+                self.assertTrue(payload["deduplicate_materials"])
+                self.assertTrue(payload["skip_glass_normal_fix"])
+        _ = app
+
+
 if __name__ == "__main__":
     unittest.main()

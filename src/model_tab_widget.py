@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import urllib.parse
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -55,6 +58,8 @@ class ModelTabWidget(QWidget):
         self._filtered: List[ModelAsset] = []
         self._selected: Optional[ModelAsset] = None
         self._last_script: str = ""
+        self._web_ready: bool = False
+        self._pending_preview_js: Optional[str] = None
 
         self._init_ui()
         self._load_settings()
@@ -105,6 +110,7 @@ class ModelTabWidget(QWidget):
             self.web_view = QWebEngineView()
             profile = self.web_view.page().profile()
             profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
+            self.web_view.loadFinished.connect(self._on_web_load_finished)
             self.web_view.setUrl(QUrl(self._viewer_url))
             center_layout.addWidget(self.web_view)
         else:
@@ -275,6 +281,7 @@ class ModelTabWidget(QWidget):
             self.lbl_path.setText("-")
             self.lbl_size.setText("-")
             self.lbl_tex.setText("-")
+            self._sync_web_preview(None)
             return
 
         self.lbl_format.setText(f"{asset.ext} ({asset.format_group})")
@@ -282,6 +289,43 @@ class ModelTabWidget(QWidget):
         self.lbl_size.setText(f"{asset.size_bytes / 1024:.1f} KB")
         tex_desc = f"MTL={'예' if asset.has_mtl else '아니오'}, 텍스처={asset.texture_count}개"
         self.lbl_tex.setText(tex_desc)
+        self._sync_web_preview(asset)
+
+    def _on_web_load_finished(self, ok: bool) -> None:
+        self._web_ready = ok
+        if ok and self._pending_preview_js and self.web_view is not None:
+            self.web_view.page().runJavaScript(self._pending_preview_js)
+            self._pending_preview_js = None
+
+    def _build_preview_payload(self, asset: ModelAsset) -> Dict[str, object]:
+        token = base64.urlsafe_b64encode(asset.folder_path.encode("utf-8")).decode("ascii").rstrip("=")
+        encoded_name = urllib.parse.quote(asset.filename)
+        if asset.preview_mode == "direct":
+            preview_url = f"/api/model/raw/{token}/{encoded_name}"
+            mtl_url = f"/api/model/raw/{token}/{urllib.parse.quote(asset.mtl_filename)}" if asset.mtl_filename else None
+        elif asset.preview_mode == "blend_cache":
+            preview_url = f"/api/model/blend-glb?path={urllib.parse.quote(asset.file_path)}"
+            mtl_url = None
+        else:
+            preview_url = None
+            mtl_url = None
+        data = asset.to_dict()
+        data["preview_url"] = preview_url
+        data["mtl_url"] = mtl_url
+        return data
+
+    def _sync_web_preview(self, asset: Optional[ModelAsset]) -> None:
+        if self.web_view is None:
+            return
+        if asset is None:
+            js = "window.clearModelFromQt && window.clearModelFromQt();"
+        else:
+            payload_json = json.dumps(self._build_preview_payload(asset), ensure_ascii=False)
+            js = f"window.previewModelFromQt && window.previewModelFromQt({payload_json});"
+        if self._web_ready:
+            self.web_view.page().runJavaScript(js)
+        else:
+            self._pending_preview_js = js
 
     def current_import_payload(self) -> Optional[Dict[str, object]]:
         if self._selected is None:

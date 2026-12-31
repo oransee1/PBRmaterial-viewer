@@ -35,11 +35,12 @@ class MainWindow(QMainWindow):
         self.material_tab = QWidget()
         mat_layout = QVBoxLayout(self.material_tab)
         mat_layout.setContentsMargins(0, 0, 0, 0)
+        base_url = viewer_url.rstrip("/")
         if HAS_WEBENGINE:
             self.material_web = QWebEngineView()
             profile = self.material_web.page().profile()
             profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
-            self.material_web.setUrl(QUrl(viewer_url))
+            self.material_web.setUrl(QUrl(f"{base_url}/?embed=qt&tab=material"))
             mat_layout.addWidget(self.material_web)
         else:
             self.material_web = None
@@ -47,7 +48,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.material_tab, "재질")
 
         # Tab 2: [모델]
-        self.model_tab = ModelTabWidget(viewer_url=viewer_url)
+        self.model_tab = ModelTabWidget(viewer_url=f"{base_url}/?embed=qt&tab=model&viewportOnly=1")
         self.model_tab.object_import_requested.connect(self._on_import_object_clicked)
         self.tabs.addTab(self.model_tab, "모델")
 
