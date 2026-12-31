@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from typing import Any, Dict, Optional
 
-from PyQt6.QtCore import QUrl
+from PyQt6.QtCore import QCoreApplication, Qt, QUrl
 from PyQt6.QtWidgets import (
     QApplication,
     QLabel,
@@ -78,8 +78,15 @@ class MainWindow(QMainWindow):
             self.model_tab.append_log(f"[WARN] {w}")
         self.statusBar().showMessage(f"오브젝트 추가 완료 ({len(imported)}개 → Imported_Assets)")
 
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self.model_tab.shutdown()
+        if self.material_web is not None:
+            self.material_web.stop()
+        super().closeEvent(event)
+
 
 def main() -> int:
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv)
     win = MainWindow()
     win.show()

@@ -561,8 +561,17 @@ class ModelTabWidget(QWidget):
             self._run_web_js(f"window.cancelModelLoadFromQt && window.cancelModelLoadFromQt({req_id});")
             self.append_log("[INFO] 모델 로딩이 사용자에 의해 취소되었습니다.")
 
-    def closeEvent(self, event) -> None:  # type: ignore[override]
+    def shutdown(self) -> None:
         self.progress_dialog.close()
+        if self.web_view is not None:
+            self.web_view.stop()
+        for worker in list(self._active_workers):
+            if worker.isRunning():
+                worker.quit()
+                worker.wait(2000)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self.shutdown()
         super().closeEvent(event)
 
     def _run_web_js(self, js: str) -> None:

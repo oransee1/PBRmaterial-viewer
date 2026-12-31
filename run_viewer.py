@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
+import os
 import sys
 import threading
+
+faulthandler.enable()
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu-sandbox")
 
 from pbr_viewer.server import create_server, run_server
 
