@@ -490,6 +490,32 @@ class TestPyQtModelTab(unittest.TestCase):
             res = convert_fbx_to_glb_cached(bad, Path(tmp) / "cache")
             self.assertFalse(res["ok"])
 
+    def test_close_model_button_resets_to_start(self) -> None:
+        import os
+        import sys
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        import src.model_tab_widget as mtw
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        with patch.object(mtw, "HAS_WEBENGINE", False):
+            tab = mtw.ModelTabWidget()
+            with tempfile.TemporaryDirectory() as tmp:
+                glb = Path(tmp) / "chair.glb"
+                glb.write_bytes(b"glTF\x02\x00\x00\x00")
+                tab.path_input.setText(str(glb))
+                tab.scan_current_path()
+                self.assertTrue(tab.add_object_btn.isEnabled())
+                tab._on_object_offset_changed([1.0, 2.0, 3.0])
+                tab.close_model_btn.click()
+                self.assertFalse(tab.add_object_btn.isEnabled())
+                self.assertIsNone(tab.current_import_payload())
+                self.assertEqual(tab.lbl_offset.text(), "0.00, 0.00, 0.00 m")
+                self.assertTrue(tab.progress_dialog.isHidden())
+        js = (Path(__file__).resolve().parent.parent / "pbr_viewer" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("resetViewerToStartFromQt", js)
+        _ = app
+
 
 if __name__ == "__main__":
     unittest.main()

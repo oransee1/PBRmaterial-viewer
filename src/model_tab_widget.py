@@ -179,6 +179,8 @@ class ModelTabWidget(QWidget):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("모델 검색...")
         self.refresh_btn = QPushButton("새로고침")
+        self.close_model_btn = QPushButton("종료")
+        self.close_model_btn.setToolTip("현재 불러온 파일을 종료하고 뷰어 시작점으로 초기화")
 
         top_bar.addWidget(self.path_input, 3)
         top_bar.addWidget(self.pick_folder_btn)
@@ -187,6 +189,7 @@ class ModelTabWidget(QWidget):
         top_bar.addWidget(self.ext_combo)
         top_bar.addWidget(self.search_input, 1)
         top_bar.addWidget(self.refresh_btn)
+        top_bar.addWidget(self.close_model_btn)
         root.addLayout(top_bar)
 
         # 3-pane splitter
@@ -309,6 +312,7 @@ class ModelTabWidget(QWidget):
         self.pick_file_btn.clicked.connect(self._on_pick_file)
         self.pick_blender_btn.clicked.connect(self._on_pick_blender)
         self.refresh_btn.clicked.connect(self.scan_current_path)
+        self.close_model_btn.clicked.connect(self._on_close_model_clicked)
         self.ext_combo.currentTextChanged.connect(self._apply_filter)
         self.search_input.textChanged.connect(self._apply_filter)
         self.table.itemSelectionChanged.connect(self._on_row_selected)
@@ -577,6 +581,23 @@ class ModelTabWidget(QWidget):
             QTimer.singleShot(1200, self.progress_bar.hide)
         else:
             self.progress_dialog.update_progress(active_req, percent, msg, indeterminate=indeterminate)
+
+    def _on_close_model_clicked(self) -> None:
+        """Close the currently loaded model and reset the viewer to its starting point."""
+        self._current_request_id += 1
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.hide()
+        self.progress_dialog.close()
+
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.blockSignals(False)
+        self._set_selected(None)
+        self._object_offset = [0.0, 0.0, 0.0]
+        self.lbl_offset.setText("0.00, 0.00, 0.00 m")
+        self._run_web_js("window.resetViewerToStartFromQt && window.resetViewerToStartFromQt();")
+        self.append_log("[INFO] 현재 불러온 파일을 종료하고 뷰어 시작점으로 초기화했습니다.")
 
     def _on_progress_cancel(self, req_id: int) -> None:
         if req_id == self._current_request_id:

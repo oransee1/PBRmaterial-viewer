@@ -1532,6 +1532,26 @@ window.cancelModelLoadFromQt = (reqId) => {
   }
 };
 
+window.resetViewerToStartFromQt = () => {
+  activeModelRequestId += 1;
+  el.vpLoading.classList.add("hidden");
+  state.modelTab.selected = null;
+  state.modelTab.wireframe = false;
+  state.modelTab.sizeMetersText = "-";
+  el.toggleWireBtn.classList.remove("active");
+  clearModelGroup();
+  el.vpMatTitle.textContent = "선택된 모델 없음";
+  el.vpMatMeta.textContent = "드래그: 회전 · 휠: 줌 · 우클릭: 이동";
+  el.modelSizeVal.textContent = "-";
+  camera.near = 0.05;
+  camera.far = 500;
+  camera.updateProjectionMatrix();
+  gridHelper.scale.set(1, 1, 1);
+  camera.position.set(3.2, 2.0, 3.2);
+  controls.target.set(0, 0.5, 0);
+  controls.update();
+};
+
 const urlParams = new URLSearchParams(window.location.search);
 if (urlParams.get("embed") === "qt") {
   document.body.classList.add("embed-qt");
