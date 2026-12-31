@@ -148,8 +148,12 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
 
     def end_headers(self) -> None:
         raw_headers = b"".join(getattr(self, "_headers_buffer", [])).lower()
-        if b"cache-control:" not in raw_headers and self.path.endswith((".html", ".js", ".css")):
-            self.send_header("Cache-Control", "no-store, must-revalidate")
+        clean_path = self.path.split("?", 1)[0]
+        if b"cache-control:" not in raw_headers and (
+            clean_path == "/" or clean_path.endswith((".html", ".js", ".css"))
+        ):
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
         super().end_headers()
 
     def do_POST(self) -> None:  # noqa: N802
@@ -473,10 +477,18 @@ def run_server(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = T
     """Start the PBR Viewer web server."""
     server = create_server(host=host, port=port)
     url = f"http://{host}:{port}"
+    index_path = (STATIC_DIR / "index.html").resolve()
+    has_tab_model_btn = False
+    if index_path.is_file():
+        has_tab_model_btn = "tabModelBtn" in index_path.read_text(encoding="utf-8", errors="replace")
     print(f"[PBR Viewer] Server running at {url}")
-    print(f"[PBR Viewer] Serving static dir: {STATIC_DIR}")
-    for fname in ("index.html", "app.js", "styles.css"):
-        fpath = STATIC_DIR / fname
+    print(f"[PBR Viewer] serving_dir={STATIC_DIR.resolve()}")
+    print(
+        f"[PBR Viewer] index_html={index_path} "
+        f"mtime={index_path.stat().st_mtime:.3f} has_tab_model_btn={has_tab_model_btn}"
+    )
+    for fname in ("app.js", "styles.css"):
+        fpath = (STATIC_DIR / fname).resolve()
         if fpath.is_file():
             print(f"[PBR Viewer]   {fname}: mtime={fpath.stat().st_mtime:.3f} ({fpath.stat().st_size} bytes)")
     if open_browser:

@@ -14,6 +14,11 @@ from pbr_viewer.blender_bridge import (
     build_blender_pbr_script,
     import_object_to_blender,
 )
+from pbr_viewer.lookdev_bake_export import (
+    build_export_glb_script,
+    build_step5_lookdev_script,
+    build_step6_bake_script,
+)
 from pbr_viewer.sample_materials import ensure_sample_materials
 from pbr_viewer.scanner import (
     classify_filename,
@@ -231,6 +236,30 @@ class TestModelImport(unittest.TestCase):
         self.assertIn('data-tab="model"', html)
         self.assertIn('id="importBlenderBtn" class="btn btn-accent full-width" disabled', html)
         self.assertIn("Imported_Assets", html)
+
+
+class TestLookdevBakeExport(unittest.TestCase):
+    def test_step5_step6_glb_scripts_compile_and_preserve_locks(self) -> None:
+        s5 = build_step5_lookdev_script("step4_uv.blend", "step5_lookdev.blend")
+        self.assertIn("Translucent_Glass_Blue", s5)
+        self.assertIn("Lighting_Rig", s5)
+        self.assertIn("Mesh81 Win_Living_Leaf", s5)
+        self.assertIn("FrontColor_Frame_Leaf", s5)
+        compile(s5, "<step5_lookdev>", "exec")
+
+        s6 = build_step6_bake_script("step5_lookdev.blend", "step6_baked.blend")
+        self.assertIn("OPENIMAGEDENOISE", s6)
+        self.assertIn("RGB_ALBEDO_NORMAL", s6)
+        self.assertIn("2048", s6)
+        self.assertIn("bpy.ops.file.pack_all()", s6)
+        self.assertIn("Imported_Assets", s6)
+        compile(s6, "<step6_bake>", "exec")
+
+        sg = build_export_glb_script("step6_baked.blend", "modelHouse.glb")
+        self.assertIn('export_format="GLB"', sg)
+        self.assertIn("export_apply=True", sg)
+        self.assertIn("export_yup=True", sg)
+        compile(sg, "<export_glb>", "exec")
 
 
 if __name__ == "__main__":
