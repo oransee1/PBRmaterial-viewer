@@ -473,7 +473,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPSer
     return ThreadingHTTPServer((host, port), PBRViewerHandler)
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
+def run_server(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = False) -> None:
     """Start the PBR Viewer web server."""
     server = create_server(host=host, port=port)
     url = f"http://{host}:{port}"

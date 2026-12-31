@@ -1,18 +1,53 @@
-"""Launch the standalone [PBR] Material Viewer."""
+"""Launch the PyQt6 native Material & Model Viewer (with embedded local server)."""
+
+from __future__ import annotations
 
 import argparse
+import sys
+import threading
 
-from pbr_viewer.server import run_server
+from pbr_viewer.server import create_server, run_server
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Standalone [PBR] Material Viewer")
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Material & Model Viewer (PyQt6 Native)")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
-    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+    parser.add_argument("--web-only", action="store_true", help="Run only the local HTTP server without PyQt6 UI")
+    parser.add_argument("--open-browser", action="store_true", help="Open external browser (only with --web-only)")
+    parser.add_argument("--no-browser", action="store_true", help="Deprecated; external browser is disabled by default")
     args = parser.parse_args()
-    run_server(host=args.host, port=args.port, open_browser=not args.no_browser)
+
+    if args.web_only:
+        run_server(host=args.host, port=args.port, open_browser=bool(args.open_browser and not args.no_browser))
+        return 0
+
+    # Start embedded local HTTP server in background (no external browser open)
+    server = None
+    try:
+        server = create_server(host=args.host, port=args.port)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+    except OSError as exc:
+        print(f"[WARN] Embedded server ({args.host}:{args.port}) bind skipped: {exc}")
+
+    try:
+        from src.main_window import main as qt_main
+    except ImportError as exc:
+        print(f"[ERROR] PyQt6를 불러올 수 없습니다: {exc}", file=sys.stderr)
+        print("PyQt6를 설치하거나 --web-only 옵션을 사용하세요.", file=sys.stderr)
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        return 1
+
+    try:
+        return qt_main()
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
