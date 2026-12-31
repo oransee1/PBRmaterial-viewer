@@ -162,10 +162,13 @@ const cradleMat = new THREE.MeshStandardMaterial({
 const previewGroup = new THREE.Group();
 scene.add(previewGroup);
 
-// Model tab preview group + bounding box helper
+// Model tab preview group + bounding box helper + wireframe overlay
 const modelGroup = new THREE.Group();
 modelGroup.visible = false;
 scene.add(modelGroup);
+const wireOverlayGroup = new THREE.Group();
+wireOverlayGroup.visible = false;
+modelGroup.add(wireOverlayGroup);
 let bboxHelper = null;
 
 function buildPreviewMesh(type) {
@@ -479,8 +482,14 @@ function clearModelGroup() {
     bboxHelper.dispose?.();
     bboxHelper = null;
   }
-  while (modelGroup.children.length > 0) {
-    const child = modelGroup.children.pop();
+  while (wireOverlayGroup.children.length > 0) {
+    const line = wireOverlayGroup.children.pop();
+    if (line.geometry) line.geometry.dispose();
+  }
+  for (let i = modelGroup.children.length - 1; i >= 0; i--) {
+    const child = modelGroup.children[i];
+    if (child === wireOverlayGroup) continue;
+    modelGroup.remove(child);
     child.traverse((node) => {
       if (node.geometry) node.geometry.dispose();
       if (node.material) {
@@ -492,14 +501,7 @@ function clearModelGroup() {
 }
 
 function applyModelWireframe(enabled) {
-  modelGroup.traverse((node) => {
-    if (node.isMesh && node.material) {
-      const mats = Array.isArray(node.material) ? node.material : [node.material];
-      mats.forEach((m) => {
-        m.wireframe = enabled;
-      });
-    }
-  });
+  wireOverlayGroup.visible = Boolean(enabled);
 }
 
 function frameCameraToBox(box) {
@@ -510,8 +512,13 @@ function frameCameraToBox(box) {
   box.getCenter(center);
 
   const diag = Math.max(size.length(), 0.5);
-  camera.near = Math.max(0.01, diag * 0.001);
-  camera.far = Math.max(1000, diag * 10);
+  if (diag > 100) {
+    camera.near = Math.max(0.5, diag * 0.002);
+    camera.far = Math.max(5000, diag * 15);
+  } else {
+    camera.near = Math.max(0.01, diag * 0.001);
+    camera.far = Math.max(1000, diag * 10);
+  }
   camera.updateProjectionMatrix();
 
   controls.target.copy(center);
@@ -531,11 +538,22 @@ function isBlackOrEmptyMaterial(mat) {
 }
 
 function normalizeLoadedModel(rootObj) {
+  // Always start in solid mode on model load
+  state.modelTab.wireframe = false;
+  el.toggleWireBtn.classList.remove("active");
+
   const fallbackMat = new THREE.MeshStandardMaterial({
     color: 0x9aa3b2,
-    roughness: 0.7,
+    roughness: 0.75,
     metalness: 0.05,
     side: THREE.DoubleSide,
+    wireframe: false,
+  });
+
+  const wireLineMat = new THREE.LineBasicMaterial({
+    color: 0x60a5fa,
+    transparent: true,
+    opacity: 0.55,
   });
 
   let meshCount = 0;
@@ -553,14 +571,17 @@ function normalizeLoadedModel(rootObj) {
         node.material = fallbackMat.clone();
       } else {
         const mats = Array.isArray(node.material) ? node.material : [node.material];
-        node.material = mats.map((m) => (noTex && isBlackOrEmptyMaterial(m)) || !m ? fallbackMat.clone() : m);
+        node.material = mats.map((m) => {
+          const mat = (noTex && isBlackOrEmptyMaterial(m)) || !m ? fallbackMat.clone() : m;
+          mat.wireframe = false;
+          return mat;
+        });
         if (node.material.length === 1) node.material = node.material[0];
       }
     }
   });
 
   modelGroup.add(rootObj);
-  applyModelWireframe(state.modelTab.wireframe);
 
   const box = new THREE.Box3().setFromObject(rootObj);
   if (meshCount === 0 || box.isEmpty()) {
@@ -584,6 +605,18 @@ function normalizeLoadedModel(rootObj) {
   bboxHelper = new THREE.Box3Helper(updatedBox, 0x4f8cff);
   bboxHelper.visible = state.activeTab === "model" && state.modelTab.showBBox;
   scene.add(bboxHelper);
+
+  // Build separate non-destructive wireframe overlay after positioning rootObj
+  rootObj.updateMatrixWorld(true);
+  rootObj.traverse((node) => {
+    if (node.isMesh && node.geometry) {
+      const edgesGeo = new THREE.EdgesGeometry(node.geometry, 20);
+      const lineSeg = new THREE.LineSegments(edgesGeo, wireLineMat);
+      lineSeg.applyMatrix4(node.matrixWorld);
+      wireOverlayGroup.add(lineSeg);
+    }
+  });
+  applyModelWireframe(false);
 
   frameCameraToBox(updatedBox);
 
@@ -1168,7 +1201,10 @@ el.resetCamBtn.addEventListener("click", () => {
     camera.position.set(2.3, 1.45, 2.5);
     controls.target.set(0, 0.1, 0);
     controls.update();
-  } else if (modelGroup.children.length > 0) {
+  } else if (modelGroup.children.length > 1) {
+    state.modelTab.wireframe = false;
+    el.toggleWireBtn.classList.remove("active");
+    applyModelWireframe(false);
     frameCameraToBox(new THREE.Box3().setFromObject(modelGroup));
   } else {
     camera.position.set(3.2, 2.0, 3.2);

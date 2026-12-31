@@ -362,8 +362,11 @@ class TestPyQtModelTab(unittest.TestCase):
     def test_app_js_has_dynamic_clipping_and_diagnostics(self) -> None:
         js = (Path(__file__).resolve().parent.parent / "pbr_viewer" / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("frameCameraToBox", js)
-        self.assertIn("Math.max(0.01, diag * 0.001)", js)
-        self.assertIn("Math.max(1000, diag * 10)", js)
+        self.assertIn("Math.max(0.5, diag * 0.002)", js)
+        self.assertIn("Math.max(5000, diag * 15)", js)
+        self.assertIn("wireOverlayGroup", js)
+        self.assertIn("EdgesGeometry", js)
+        self.assertIn("wireframe: false", js)
         self.assertIn("THREE.DoubleSide", js)
         self.assertIn("meshCount", js)
         self.assertIn("vertexCount", js)
