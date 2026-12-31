@@ -26,7 +26,13 @@ class ModelLoadProgressDialog(QDialog):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("3D 모델 로딩 진행 상황")
-        self.setWindowModality(Qt.WindowModality.NonModal)
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.CustomizeWindowHint
+        )
+        self.setModal(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.setMinimumWidth(420)
         self._request_id: int = 0
         self._start_time: float = 0.0
@@ -82,9 +88,14 @@ class ModelLoadProgressDialog(QDialog):
             elapsed = time.monotonic() - self._start_time
             self.lbl_elapsed.setText(f"경과 시간: {elapsed:.1f}s")
 
-    def present_for_request(self, request_id: int, file_name: str, ext: str, size_bytes: int) -> None:
-        """Reset state and immediately show/raise the non-modal progress dialog."""
+    def present_for_request(self, request_id: int, file_name: str, ext: str = "", size_bytes: int = 0) -> None:
+        """Reset state, center on parent window, and immediately show/raise the dialog."""
         self.start_request(request_id, file_name, ext, size_bytes)
+        parent = self.parentWidget()
+        if parent is not None and parent.window() is not None:
+            center = parent.window().geometry().center()
+            self.adjustSize()
+            self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -140,7 +151,9 @@ class ModelLoadProgressDialog(QDialog):
         self.lbl_phase.setText("완료")
         if summary:
             self.lbl_detail.setText(summary)
-        QTimer.singleShot(400, lambda req=self._request_id: self._auto_close_if_matching(req))
+        elapsed_ms = int((time.monotonic() - self._start_time) * 1000) if self._start_time > 0 else 400
+        close_delay = max(400, 300 - elapsed_ms + 300)
+        QTimer.singleShot(close_delay, lambda req=self._request_id: self._auto_close_if_matching(req))
 
     def _auto_close_if_matching(self, req_id: int) -> None:
         if req_id == self._request_id and not self._active:

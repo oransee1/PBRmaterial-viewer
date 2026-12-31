@@ -68,15 +68,16 @@ if HAS_WEBENGINE:
             self._on_progress = on_progress
 
         def javaScriptConsoleMessage(self, level, message: str, lineNumber: int, sourceID: str) -> None:  # type: ignore[override]
-            if "[MODEL_PROGRESS]" in message and self._on_progress is not None:
-                raw_json = message.split("[MODEL_PROGRESS]", 1)[1].strip()
-                try:
-                    payload = json.loads(raw_json)
-                    if isinstance(payload, dict):
-                        self._on_progress(payload)
-                except json.JSONDecodeError:
-                    pass
-                return
+            for prefix in ("[PROGRESS_JSON]", "[MODEL_PROGRESS]"):
+                if prefix in message and self._on_progress is not None:
+                    raw_json = message.split(prefix, 1)[1].strip()
+                    try:
+                        payload = json.loads(raw_json)
+                        if isinstance(payload, dict):
+                            self._on_progress(payload)
+                    except json.JSONDecodeError:
+                        pass
+                    return
             if "[LARGE_SCALE_FBX]" in message and self._on_large_scale is not None:
                 self._on_large_scale(message.replace("[LARGE_SCALE_FBX]", "").strip())
             super().javaScriptConsoleMessage(level, message, lineNumber, sourceID)
@@ -558,6 +559,9 @@ class ModelTabWidget(QWidget):
                 if asset.preview_mode != "blender_only":
                     self.progress_dialog.present_for_request(
                         self._current_request_id, asset.filename, asset.ext, asset.size_bytes
+                    )
+                    self.append_log(
+                        f"[INFO] progress_dialog_shown request_id={self._current_request_id} file={asset.filename}"
                     )
 
         req_id = self._current_request_id

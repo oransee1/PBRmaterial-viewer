@@ -646,7 +646,7 @@ function emitModelProgress(requestId, fileName, phase, percent, message, indeter
     el.vpLoading.textContent = indeterminate ? `${message}` : `${message} (${rounded}%)`;
   }
   console.info(
-    "[MODEL_PROGRESS]" +
+    "[PROGRESS_JSON]" +
       JSON.stringify({
         type: "model_load_progress",
         requestId: requestId,
@@ -697,7 +697,7 @@ async function loadModelToViewport(modelAsset) {
 
   el.vpLoading.textContent = modelAsset.ext === ".blend" ? ".blend → .glb 변환 및 로딩 중..." : "3D 모델 로딩 중...";
   el.vpLoading.classList.remove("hidden");
-  emitModelProgress(reqId, modelAsset.filename, "parsing", 5, "모델 로딩 시작...");
+  emitModelProgress(reqId, modelAsset.filename, "parsing", 0, "모델 로딩 시작...");
 
   try {
     if (modelAsset.ext === ".blend") {

@@ -372,7 +372,7 @@ class TestPyQtModelTab(unittest.TestCase):
         self.assertIn("vertexCount", js)
         self.assertIn("[LARGE_SCALE_FBX]", js)
         self.assertIn("emitModelProgress", js)
-        self.assertIn("[MODEL_PROGRESS]", js)
+        self.assertIn("[PROGRESS_JSON]", js)
         self.assertIn("activeModelRequestId", js)
 
     def test_progress_bar_request_id_guard_and_error_reset(self) -> None:
