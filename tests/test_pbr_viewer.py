@@ -419,7 +419,8 @@ class TestPyQtModelTab(unittest.TestCase):
         cancelled_ids = []
         dlg.cancel_requested.connect(cancelled_ids.append)
 
-        dlg.start_request(10, "modern_living_room_interior_scene.fbx", ".fbx", 68529 * 1024)
+        dlg.present_for_request(10, "modern_living_room_interior_scene.fbx", ".fbx", 68529 * 1024)
+        self.assertTrue(dlg.isVisible())
         self.assertEqual(dlg.progress_bar.value(), 0)
 
         # Mismatched request_id must be ignored

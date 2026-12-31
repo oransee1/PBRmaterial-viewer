@@ -556,11 +556,9 @@ class ModelTabWidget(QWidget):
                 self.progress_bar.setFormat(f"%p% — {asset.filename} 준비 중...")
                 self.progress_bar.show()
                 if asset.preview_mode != "blender_only":
-                    self.progress_dialog.start_request(
+                    self.progress_dialog.present_for_request(
                         self._current_request_id, asset.filename, asset.ext, asset.size_bytes
                     )
-                    self.progress_dialog.show()
-                    self.progress_dialog.raise_()
 
         req_id = self._current_request_id
 

@@ -82,6 +82,13 @@ class ModelLoadProgressDialog(QDialog):
             elapsed = time.monotonic() - self._start_time
             self.lbl_elapsed.setText(f"경과 시간: {elapsed:.1f}s")
 
+    def present_for_request(self, request_id: int, file_name: str, ext: str, size_bytes: int) -> None:
+        """Reset state and immediately show/raise the non-modal progress dialog."""
+        self.start_request(request_id, file_name, ext, size_bytes)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     def start_request(self, request_id: int, file_name: str, ext: str, size_bytes: int) -> None:
         """Reset dialog state for a new loading request."""
         self._request_id = int(request_id)
