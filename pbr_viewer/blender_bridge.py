@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
+import shutil
 import socket
-from typing import Any, Dict
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-from .scanner import PROTECTED_MATERIALS, PBRMaterialSet
+from .scanner import PROTECTED_MATERIALS, PROTECTED_OBJECTS, USD_EXTENSIONS, PBRMaterialSet
 
 
 def build_blender_pbr_script(
@@ -241,3 +247,335 @@ def send_to_blender_mcp(
             "ok": False,
             "error": f"BlenderMCP({host}:{port}) 연결 실패: {exc}. Blender가 실행 중인지 확인하거나 생성된 bpy 스크립트를 복사해 사용하세요.",
         }
+
+
+def build_blender_object_import_script(
+    file_path: str,
+    ext: str = "",
+    collection_name: str = "Imported_Assets",
+    place_at_cursor: bool = True,
+    scale_mode: str = "m_normalized_1to1",
+    deduplicate_materials: bool = True,
+    skip_glass_normal_fix: bool = True,
+) -> str:
+    """Generate a self-contained Blender 5.2.1 LTS bpy script to import a 3D model."""
+    resolved_ext = (ext or Path(file_path).suffix).lower()
+    if resolved_ext and not resolved_ext.startswith("."):
+        resolved_ext = f".{resolved_ext}"
+
+    protected_objs = sorted(PROTECTED_OBJECTS)
+    protected_mats = sorted(PROTECTED_MATERIALS)
+    usd_exts = sorted(USD_EXTENSIONS)
+
+    return f'''import json
+import re
+from pathlib import Path
+import bpy
+from mathutils import Vector
+
+FILE_PATH = {str(file_path)!r}
+EXT = {resolved_ext!r}
+COLLECTION_NAME = {str(collection_name or "Imported_Assets")!r}
+PLACE_AT_CURSOR = {bool(place_at_cursor)!r}
+SCALE_MODE = {str(scale_mode or "m_normalized_1to1")!r}
+DEDUPLICATE_MATERIALS = {bool(deduplicate_materials)!r}
+SKIP_GLASS_NORMAL_FIX = {bool(skip_glass_normal_fix)!r}
+
+PROTECTED_OBJECTS = set({protected_objs!r})
+PROTECTED_MATERIALS = set({protected_mats!r})
+USD_EXTENSIONS = set({usd_exts!r})
+
+
+def _ensure_collection(name: str):
+    col = bpy.data.collections.get(name)
+    if col is None:
+        col = bpy.data.collections.new(name)
+        bpy.context.scene.collection.children.link(col)
+    elif col.name not in bpy.context.scene.collection.children:
+        try:
+            bpy.context.scene.collection.children.link(col)
+        except RuntimeError:
+            pass
+    return col
+
+
+def _isolate_to_collection(objs, target_col):
+    for obj in objs:
+        for col in list(obj.users_collection):
+            if col != target_col:
+                col.objects.unlink(obj)
+        if obj.name not in target_col.objects:
+            target_col.objects.link(obj)
+
+
+def _is_glass_material(mat) -> bool:
+    if mat is None:
+        return False
+    if mat.name in PROTECTED_MATERIALS:
+        return True
+    low = mat.name.lower()
+    return "glass" in low or "translucent" in low
+
+
+def _deduplicate_materials(objs):
+    suffix_re = re.compile(r"^(.+)\\.\\d{{3}}$")
+    for obj in objs:
+        if obj.type != "MESH" or not obj.data:
+            continue
+        for idx, mat in enumerate(list(obj.data.materials)):
+            if mat is None or mat.name in PROTECTED_MATERIALS:
+                continue
+            m = suffix_re.match(mat.name)
+            if not m:
+                continue
+            base_mat = bpy.data.materials.get(m.group(1))
+            if base_mat is not None and base_mat.name not in PROTECTED_MATERIALS:
+                obj.data.materials[idx] = base_mat
+
+
+def _collect_missing_textures(objs):
+    missing = []
+    seen = set()
+    for obj in objs:
+        if obj.type != "MESH" or not obj.data:
+            continue
+        for mat in obj.data.materials:
+            if mat is None or not mat.use_nodes or not mat.node_tree:
+                continue
+            if SKIP_GLASS_NORMAL_FIX and _is_glass_material(mat):
+                continue
+            for node in mat.node_tree.nodes:
+                if node.type == "TEX_IMAGE" and node.image is not None:
+                    img = node.image
+                    if img.packed_file is None and img.filepath:
+                        abs_p = Path(bpy.path.abspath(img.filepath))
+                        if not abs_p.exists() and img.filepath not in seen:
+                            seen.add(img.filepath)
+                            missing.append(img.filepath)
+    return missing
+
+
+def _import_by_extension(warnings):
+    if EXT in {{".glb", ".gltf"}}:
+        bpy.ops.import_scene.gltf(filepath=FILE_PATH)
+    elif EXT == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=FILE_PATH)
+    elif EXT == ".obj":
+        bpy.ops.wm.obj_import(filepath=FILE_PATH)
+    elif EXT in USD_EXTENSIONS:
+        bpy.ops.wm.usd_import(filepath=FILE_PATH)
+    elif EXT == ".blend":
+        target_col = _ensure_collection(COLLECTION_NAME)
+        with bpy.data.libraries.load(FILE_PATH, link=False) as (data_from, data_to):
+            data_to.objects = [
+                name for name in data_from.objects
+                if name not in PROTECTED_OBJECTS and not name.startswith("FrontColor")
+            ]
+        for obj in data_to.objects:
+            if obj is not None:
+                if obj.name in PROTECTED_OBJECTS:
+                    warnings.append(f"보호 오브젝트 충돌 건너뜀: {{obj.name}}")
+                    continue
+                target_col.objects.link(obj)
+    else:
+        raise ValueError(f"지원하지 않는 3D 모델 확장자입니다: {{EXT}}")
+
+
+def run():
+    warnings = []
+    if not Path(FILE_PATH).exists():
+        raise FileNotFoundError(f"모델 파일을 찾을 수 없습니다: {{FILE_PATH}}")
+
+    before_objs = set(bpy.data.objects)
+    _import_by_extension(warnings)
+    new_objs = [o for o in bpy.data.objects if o not in before_objs]
+
+    # Filter out any accidental protected name collisions
+    safe_objs = []
+    for obj in new_objs:
+        if obj.name in PROTECTED_OBJECTS:
+            warnings.append(f"보호 오브젝트 이름 충돌 감지: {{obj.name}}")
+            continue
+        safe_objs.append(obj)
+
+    target_col = _ensure_collection(COLLECTION_NAME)
+    _isolate_to_collection(safe_objs, target_col)
+
+    if SCALE_MODE == "m_normalized_1to1" and safe_objs:
+        bpy.ops.object.select_all(action="DESELECT")
+        for obj in safe_objs:
+            obj.select_set(True)
+        bpy.context.view_layer.objects.active = safe_objs[0]
+        try:
+            bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        except Exception as exc:
+            warnings.append(f"Apply Scale 경고: {{exc}}")
+
+    if PLACE_AT_CURSOR and safe_objs:
+        cursor_loc = bpy.context.scene.cursor.location.copy()
+        roots = [o for o in safe_objs if o.parent not in safe_objs]
+        if roots:
+            # Offset root objects so their group center aligns to 3D cursor
+            avg = sum((r.location for r in roots), Vector((0.0, 0.0, 0.0))) / len(roots)
+            delta = cursor_loc - avg
+            for r in roots:
+                r.location = r.location + delta
+
+    if DEDUPLICATE_MATERIALS and safe_objs:
+        _deduplicate_materials(safe_objs)
+
+    missing_textures = _collect_missing_textures(safe_objs)
+    if missing_textures:
+        warnings.append(f"누락 텍스처 {{len(missing_textures)}}건 감지")
+
+    result = {{
+        "imported_objects": [o.name for o in safe_objs],
+        "missing_textures": missing_textures,
+        "warnings": warnings,
+        "bridge_reload_status": "ok",
+        "collection_name": COLLECTION_NAME,
+        "scale_mode": SCALE_MODE,
+    }}
+    print("__IMPORT_RESULT__:" + json.dumps(result, ensure_ascii=False))
+    return result
+
+
+run()
+'''
+
+
+def _parse_import_result(raw_response: Any) -> Dict[str, Any]:
+    """Extract structured import result from BlenderMCP response if present."""
+    text = raw_response if isinstance(raw_response, str) else json.dumps(raw_response, ensure_ascii=False)
+    marker = "__IMPORT_RESULT__:"
+    idx = text.rfind(marker)
+    if idx != -1:
+        tail = text[idx + len(marker):].strip()
+        first_line = tail.splitlines()[0].strip()
+        try:
+            parsed = json.loads(first_line)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def import_object_to_blender(
+    file_path: str,
+    ext: str = "",
+    collection_name: str = "Imported_Assets",
+    place_at_cursor: bool = True,
+    scale_mode: str = "m_normalized_1to1",
+    deduplicate_materials: bool = True,
+    skip_glass_normal_fix: bool = True,
+    host: str = "127.0.0.1",
+    port: int = 9877,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Import a local 3D model into the running Blender scene via BlenderMCP."""
+    resolved_ext = (ext or Path(file_path).suffix).lower()
+    payload = {
+        "file_path": str(file_path),
+        "ext": resolved_ext,
+        "collection_name": collection_name or "Imported_Assets",
+        "place_at_cursor": bool(place_at_cursor),
+        "scale_mode": scale_mode or "m_normalized_1to1",
+        "deduplicate_materials": bool(deduplicate_materials),
+        "skip_glass_normal_fix": bool(skip_glass_normal_fix),
+    }
+    script = build_blender_object_import_script(**payload)
+    mcp_res = send_to_blender_mcp(script, host=host, port=port, timeout=timeout)
+
+    if not mcp_res.get("ok"):
+        err_msg = mcp_res.get("error", "BlenderMCP 연결 실패")
+        return {
+            "ok": False,
+            "payload": payload,
+            "imported_objects": [],
+            "missing_textures": [],
+            "warnings": [f"[WARN] {err_msg}"],
+            "bridge_reload_status": "disconnected",
+            "error": err_msg,
+            "script": script,
+        }
+
+    parsed = _parse_import_result(mcp_res.get("response", ""))
+    return {
+        "ok": True,
+        "payload": payload,
+        "imported_objects": parsed.get("imported_objects", []),
+        "missing_textures": parsed.get("missing_textures", []),
+        "warnings": parsed.get("warnings", []),
+        "bridge_reload_status": parsed.get("bridge_reload_status", "ok"),
+        "response": mcp_res.get("response"),
+        "script": script,
+    }
+
+
+def find_blender_executable() -> Optional[str]:
+    """Locate a Blender executable from BLENDER_PATH env, PATH, or standard install dirs."""
+    env_path = os.environ.get("BLENDER_PATH", "").strip()
+    if env_path and Path(env_path).is_file():
+        return env_path
+
+    on_path = shutil.which("blender")
+    if on_path:
+        return on_path
+
+    base_dir = Path(r"C:\Program Files\Blender Foundation")
+    if base_dir.is_dir():
+        candidates = sorted(base_dir.glob("Blender*/blender.exe"), reverse=True)
+        if candidates:
+            return str(candidates[0])
+    return None
+
+
+def convert_blend_to_glb_cached(
+    blend_path: Path,
+    cache_dir: Path,
+    timeout: float = 60.0,
+) -> Dict[str, Any]:
+    """Convert a .blend file to a cached .glb keyed by path + mtime_ns."""
+    resolved = blend_path.resolve()
+    if not resolved.is_file() or resolved.suffix.lower() != ".blend":
+        return {"ok": False, "error": f"유효한 .blend 파일이 아닙니다: {blend_path}"}
+
+    mtime_ns = resolved.stat().st_mtime_ns
+    path_hash = hashlib.sha1(str(resolved).lower().encode("utf-8")).hexdigest()[:16]
+    models_cache = cache_dir / "models"
+    models_cache.mkdir(parents=True, exist_ok=True)
+    cached_glb = models_cache / f"{path_hash}_{mtime_ns}.glb"
+
+    if cached_glb.is_file():
+        return {"ok": True, "glb_path": str(cached_glb), "cached": True}
+
+    blender_exe = find_blender_executable()
+    if not blender_exe:
+        return {
+            "ok": False,
+            "error": "[WARN] Blender 실행 파일을 찾을 수 없어 .blend 미리보기 변환을 수행할 수 없습니다. (BLENDER_PATH 확인 또는 [오브젝트 추가]로 직접 반입)",
+        }
+
+    py_expr = (
+        "import bpy; "
+        f"bpy.ops.wm.open_mainfile(filepath={str(resolved)!r}); "
+        f"bpy.ops.export_scene.gltf(filepath={str(cached_glb)!r}, export_format='GLB')"
+    )
+    try:
+        proc = subprocess.run(
+            [blender_exe, "--background", "--factory-startup", "--python-expr", py_expr],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f".blend → .glb 변환 실행 실패: {exc}"}
+
+    if proc.returncode != 0 or not cached_glb.is_file():
+        return {
+            "ok": False,
+            "error": f".blend → .glb 변환 실패 (code={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}",
+        }
+
+    return {"ok": True, "glb_path": str(cached_glb), "cached": False}

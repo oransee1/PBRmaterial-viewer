@@ -10,8 +10,18 @@ from typing import Dict, List, Optional
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".webp", ".bmp", ".exr"}
 
+MODEL_EXTENSIONS = {".glb", ".gltf", ".fbx", ".obj", ".usd", ".usda", ".usdc", ".usdz", ".blend"}
+
+USD_EXTENSIONS = {".usd", ".usda", ".usdc", ".usdz"}
+
 PROTECTED_MATERIALS = frozenset({
     "Translucent_Glass_Blue",
+})
+
+PROTECTED_OBJECTS = frozenset({
+    "Lighting_Rig",
+    "Architecture_Wall",
+    "ModelHouse_Floor",
 })
 
 # Ordered priority of map types and their matching filename tokens.
@@ -227,6 +237,173 @@ def scan_directory_tree(root_path: Path, max_depth: int = 4) -> List[PBRMaterial
 
         for sub in subdirs:
             _walk(sub, depth + 1)
+
+    _walk(root_path, 0)
+    return results
+
+
+@dataclass
+class ModelAsset:
+    """Represents a scanned 3D model asset for preview and Blender import."""
+
+    id: str
+    name: str
+    filename: str
+    ext: str
+    format_group: str
+    file_path: str
+    folder_path: str
+    size_bytes: int
+    mtime_ns: int
+    has_mtl: bool = False
+    mtl_filename: str = ""
+    has_textures: bool = False
+    texture_count: int = 0
+    preview_mode: str = "direct"
+    warnings: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def classify_model_format(ext: str) -> tuple[str, str]:
+    """Return (format_group, preview_mode) for a model extension."""
+    low = ext.lower()
+    if low in {".glb", ".gltf"}:
+        return "glb", "direct"
+    if low == ".fbx":
+        return "fbx", "direct"
+    if low == ".obj":
+        return "obj", "direct"
+    if low in USD_EXTENSIONS:
+        return "usd", "blender_only"
+    if low == ".blend":
+        return "blend", "blend_cache"
+    return "unknown", "unsupported"
+
+
+def _find_companion_assets(model_path: Path) -> tuple[bool, str, int]:
+    """Check for companion .mtl and texture files near a 3D model."""
+    folder = model_path.parent
+    has_mtl = False
+    mtl_filename = ""
+    if model_path.suffix.lower() == ".obj":
+        exact_mtl = folder / f"{model_path.stem}.mtl"
+        if exact_mtl.is_file():
+            has_mtl = True
+            mtl_filename = exact_mtl.name
+        else:
+            any_mtl = next((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".mtl"), None)
+            if any_mtl is not None:
+                has_mtl = True
+                mtl_filename = any_mtl.name
+
+    tex_count = 0
+    search_dirs = [folder]
+    for sub_name in ("textures", "Textures", "tex", "maps"):
+        sub = folder / sub_name
+        if sub.is_dir():
+            search_dirs.append(sub)
+
+    for d in search_dirs:
+        try:
+            tex_count += sum(1 for p in d.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+        except PermissionError:
+            pass
+
+    return has_mtl, mtl_filename, tex_count
+
+
+def scan_model_file(file_path: Path) -> Optional[ModelAsset]:
+    """Inspect a single 3D model file and return a ModelAsset if supported."""
+    if not file_path.is_file():
+        return None
+    ext = file_path.suffix.lower()
+    if ext not in MODEL_EXTENSIONS:
+        return None
+
+    resolved = file_path.resolve()
+    stat = resolved.stat()
+    format_group, preview_mode = classify_model_format(ext)
+    has_mtl, mtl_filename, tex_count = _find_companion_assets(resolved)
+
+    warnings: List[str] = []
+    if ext == ".obj" and not has_mtl:
+        warnings.append(".mtl 파일 없음 — 기본 MeshStandardMaterial 폴백 적용")
+    if ext in {".obj", ".fbx", ".gltf"} and tex_count == 0:
+        warnings.append("동반 텍스처 미감지 — 내장/폴백 재질 사용")
+    if format_group == "usd":
+        warnings.append("USD 포맷은 웹 뷰어 직접 미리보기 대신 Blender 직접 반입을 지원합니다.")
+
+    asset_id = hashlib.sha1(str(resolved).lower().encode("utf-8")).hexdigest()[:16]
+    return ModelAsset(
+        id=asset_id,
+        name=resolved.stem,
+        filename=resolved.name,
+        ext=ext,
+        format_group=format_group,
+        file_path=str(resolved),
+        folder_path=str(resolved.parent),
+        size_bytes=stat.st_size,
+        mtime_ns=stat.st_mtime_ns,
+        has_mtl=has_mtl,
+        mtl_filename=mtl_filename,
+        has_textures=tex_count > 0,
+        texture_count=tex_count,
+        preview_mode=preview_mode,
+        warnings=warnings,
+    )
+
+
+def scan_model_tree(root_path: Path, ext_filter: str = "all", max_depth: int = 4) -> List[ModelAsset]:
+    """Scan a file or directory tree for supported 3D model assets."""
+    if not root_path.exists():
+        return []
+
+    norm_filter = (ext_filter or "all").strip().lower()
+    if norm_filter != "all" and not norm_filter.startswith("."):
+        norm_filter = f".{norm_filter}"
+
+    def _matches_filter(asset: ModelAsset) -> bool:
+        if norm_filter == "all":
+            return True
+        if norm_filter == ".usd":
+            return asset.ext in USD_EXTENSIONS
+        if norm_filter == ".glb":
+            return asset.ext in {".glb", ".gltf"}
+        return asset.ext == norm_filter
+
+    if root_path.is_file():
+        asset = scan_model_file(root_path)
+        if asset and _matches_filter(asset):
+            return [asset]
+        return []
+
+    results: List[ModelAsset] = []
+    seen_dirs: set[Path] = set()
+
+    def _walk(current: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        resolved = current.resolve()
+        if resolved in seen_dirs:
+            return
+        seen_dirs.add(resolved)
+
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
+        except PermissionError:
+            return
+
+        for entry in entries:
+            if entry.is_file() and entry.suffix.lower() in MODEL_EXTENSIONS:
+                asset = scan_model_file(entry)
+                if asset and _matches_filter(asset):
+                    results.append(asset)
+
+        for entry in entries:
+            if entry.is_dir() and not entry.name.startswith("."):
+                _walk(entry, depth + 1)
 
     _walk(root_path, 0)
     return results

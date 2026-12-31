@@ -1,32 +1,67 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
+import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
+import { MTLLoader } from "three/addons/loaders/MTLLoader.js";
 
-// ---------- State ----------
+// ---------- Independent Tab States ----------
 const state = {
-  materials: [],
-  filtered: [],
-  selected: null,
-  meshType: "shaderball",
-  aoFactor: 0.30,
-  normalStrength: 1.0,
-  tiling: 1,
-  flipNormalY: false,
-  useBumpAux: false,
-  useCavity: false,
-  useSpecular: false,
+  activeTab: "material",
   showGrid: true,
   lightPreset: "studio",
+  materialTab: {
+    folderPath: "",
+    searchQuery: "",
+    filterValue: "all",
+    materials: [],
+    filtered: [],
+    selected: null,
+    meshType: "shaderball",
+    aoFactor: 0.30,
+    normalStrength: 1.0,
+    tiling: 1,
+    flipNormalY: false,
+    useBumpAux: false,
+    useCavity: false,
+    useSpecular: false,
+    cameraPos: [2.3, 1.45, 2.5],
+    cameraTarget: [0, 0.1, 0],
+  },
+  modelTab: {
+    folderPath: "",
+    searchQuery: "",
+    extFilter: "all",
+    models: [],
+    filtered: [],
+    selected: null,
+    showBBox: true,
+    wireframe: false,
+    placeAtCursor: true,
+    skipGlassNormalFix: true,
+    deduplicateMaterials: true,
+    collectionName: "Imported_Assets",
+    sizeMetersText: "-",
+    logs: [],
+    cameraPos: [3.2, 2.0, 3.2],
+    cameraTarget: [0, 0.5, 0],
+  },
 };
 
 // ---------- DOM ----------
 const el = {
+  tabMaterialBtn: document.getElementById("tabMaterialBtn"),
+  tabModelBtn: document.getElementById("tabModelBtn"),
   folderInput: document.getElementById("folderInput"),
   pickFolderBtn: document.getElementById("pickFolderBtn"),
+  pickFileBtn: document.getElementById("pickFileBtn"),
   scanBtn: document.getElementById("scanBtn"),
   sampleBtn: document.getElementById("sampleBtn"),
   searchInput: document.getElementById("searchInput"),
   filterSelect: document.getElementById("filterSelect"),
+  modelExtFilter: document.getElementById("modelExtFilter"),
+  libraryTitle: document.getElementById("libraryTitle"),
   galleryGrid: document.getElementById("galleryGrid"),
   galleryCount: document.getElementById("galleryCount"),
   viewportContainer: document.getElementById("viewportContainer"),
@@ -34,10 +69,16 @@ const el = {
   vpMatMeta: document.getElementById("vpMatMeta"),
   vpLoading: document.getElementById("vpLoading"),
   meshSelector: document.getElementById("meshSelector"),
+  modelTools: document.getElementById("modelTools"),
+  toggleBBoxBtn: document.getElementById("toggleBBoxBtn"),
+  toggleWireBtn: document.getElementById("toggleWireBtn"),
   lightPreset: document.getElementById("lightPreset"),
   toggleGridBtn: document.getElementById("toggleGridBtn"),
   resetCamBtn: document.getElementById("resetCamBtn"),
+  inspectorTitle: document.getElementById("inspectorTitle"),
   prefixBadge: document.getElementById("prefixBadge"),
+  materialInspectorBody: document.getElementById("materialInspectorBody"),
+  modelInspectorBody: document.getElementById("modelInspectorBody"),
   aoSlider: document.getElementById("aoSlider"),
   aoVal: document.getElementById("aoVal"),
   nrmSlider: document.getElementById("nrmSlider"),
@@ -50,6 +91,13 @@ const el = {
   useSpecular: document.getElementById("useSpecular"),
   mapsList: document.getElementById("mapsList"),
   logsList: document.getElementById("logsList"),
+  modelFormatVal: document.getElementById("modelFormatVal"),
+  modelSizeVal: document.getElementById("modelSizeVal"),
+  modelCollectionVal: document.getElementById("modelCollectionVal"),
+  placeAtCursorChk: document.getElementById("placeAtCursorChk"),
+  skipGlassNormalChk: document.getElementById("skipGlassNormalChk"),
+  dedupMaterialsChk: document.getElementById("dedupMaterialsChk"),
+  modelLogsList: document.getElementById("modelLogsList"),
   importBlenderBtn: document.getElementById("importBlenderBtn"),
   viewScriptBtn: document.getElementById("viewScriptBtn"),
   actionStatus: document.getElementById("actionStatus"),
@@ -70,13 +118,13 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 el.viewportContainer.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 100);
-camera.position.set(2.3, 1.45, 2.5);
+const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 500);
+camera.position.set(...state.materialTab.cameraPos);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.07;
-controls.target.set(0, 0.1, 0);
+controls.target.set(...state.materialTab.cameraTarget);
 
 const pmrem = new THREE.PMREMGenerator(renderer);
 const studioEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -97,21 +145,25 @@ const gridHelper = new THREE.GridHelper(12, 24, 0x3f4756, 0x262b35);
 gridHelper.position.y = -1.02;
 scene.add(gridHelper);
 
-// Active material applied to preview mesh
+// Material tab preview group
 const previewMat = new THREE.MeshPhysicalMaterial({
   color: 0x8b92a0,
   roughness: 0.5,
   metalness: 0.0,
 });
-
 const cradleMat = new THREE.MeshStandardMaterial({
   color: 0xe5e7eb,
   roughness: 0.35,
   metalness: 0.05,
 });
-
 const previewGroup = new THREE.Group();
 scene.add(previewGroup);
+
+// Model tab preview group + bounding box helper
+const modelGroup = new THREE.Group();
+modelGroup.visible = false;
+scene.add(modelGroup);
+let bboxHelper = null;
 
 function buildPreviewMesh(type) {
   while (previewGroup.children.length > 0) {
@@ -126,15 +178,12 @@ function buildPreviewMesh(type) {
     sphere.receiveShadow = true;
     previewGroup.add(sphere);
 
-    // White shader-ball cradle (matching Blender viewport aesthetic)
-    const cradleGeo = new THREE.CylinderGeometry(0.95, 0.82, 0.38, 64, 1, false);
-    const cradle = new THREE.Mesh(cradleGeo, cradleMat);
+    const cradle = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.82, 0.38, 64, 1, false), cradleMat);
     cradle.position.y = -0.62;
     cradle.receiveShadow = true;
     previewGroup.add(cradle);
 
-    const ringGeo = new THREE.TorusGeometry(0.93, 0.07, 20, 64);
-    const ring = new THREE.Mesh(ringGeo, cradleMat);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.93, 0.07, 20, 64), cradleMat);
     ring.rotation.x = Math.PI / 2;
     ring.position.y = -0.43;
     previewGroup.add(ring);
@@ -169,7 +218,7 @@ function buildPreviewMesh(type) {
   }
 }
 
-buildPreviewMesh(state.meshType);
+buildPreviewMesh(state.materialTab.meshType);
 
 function applyLightPreset(preset) {
   if (preset === "outdoor") {
@@ -211,7 +260,7 @@ function animate() {
 }
 animate();
 
-// ---------- Texture Loading & Principled BSDF Mapping ----------
+// ---------- Material Texture Loading & Principled BSDF Mapping ----------
 const texLoader = new THREE.TextureLoader();
 
 function textureUrl(filePath) {
@@ -225,7 +274,7 @@ function loadTextureAsync(filePath, isSRGB) {
       (tex) => {
         tex.wrapS = THREE.RepeatWrapping;
         tex.wrapT = THREE.RepeatWrapping;
-        tex.repeat.set(state.tiling, state.tiling);
+        tex.repeat.set(state.materialTab.tiling, state.materialTab.tiling);
         tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
         tex.needsUpdate = true;
         resolve(tex);
@@ -254,7 +303,7 @@ function invertGrayTexture(tex) {
   const out = new THREE.CanvasTexture(canvas);
   out.wrapS = THREE.RepeatWrapping;
   out.wrapT = THREE.RepeatWrapping;
-  out.repeat.set(state.tiling, state.tiling);
+  out.repeat.set(state.materialTab.tiling, state.materialTab.tiling);
   out.colorSpace = THREE.NoColorSpace;
   return out;
 }
@@ -270,6 +319,8 @@ function disposeMaterialMaps(mat) {
 
 async function applyMaterialToViewport(matSet) {
   if (!matSet) return;
+  const mt = state.materialTab;
+  el.vpLoading.textContent = "텍스처 로딩 중...";
   el.vpLoading.classList.remove("hidden");
   el.vpMatTitle.textContent = matSet.name;
   el.vpMatMeta.textContent = `${matSet.map_count}개 맵 감지 · 접두사 ${matSet.prefix}`;
@@ -289,7 +340,7 @@ async function applyMaterialToViewport(matSet) {
 
     if (maps.ao) {
       previewMat.aoMap = await loadTextureAsync(maps.ao.path, false);
-      previewMat.aoMapIntensity = state.aoFactor;
+      previewMat.aoMapIntensity = mt.aoFactor;
     }
 
     if (maps.roughness) {
@@ -309,16 +360,16 @@ async function applyMaterialToViewport(matSet) {
 
     if (maps.normal) {
       previewMat.normalMap = await loadTextureAsync(maps.normal.path, false);
-      const ySign = state.flipNormalY ? -1 : 1;
-      previewMat.normalScale.set(state.normalStrength, state.normalStrength * ySign);
+      const ySign = mt.flipNormalY ? -1 : 1;
+      previewMat.normalScale.set(mt.normalStrength, mt.normalStrength * ySign);
     }
 
-    if (maps.bump && (!maps.normal || state.useBumpAux)) {
+    if (maps.bump && (!maps.normal || mt.useBumpAux)) {
       previewMat.bumpMap = await loadTextureAsync(maps.bump.path, false);
       previewMat.bumpScale = maps.normal ? 0.02 : 0.05;
     }
 
-    if (maps.specular && state.useSpecular) {
+    if (maps.specular && mt.useSpecular) {
       previewMat.specularIntensityMap = await loadTextureAsync(maps.specular.path, false);
     }
 
@@ -331,12 +382,13 @@ async function applyMaterialToViewport(matSet) {
 }
 
 function updateLiveShaderUniforms() {
-  previewMat.aoMapIntensity = state.aoFactor;
-  const ySign = state.flipNormalY ? -1 : 1;
-  previewMat.normalScale.set(state.normalStrength, state.normalStrength * ySign);
+  const mt = state.materialTab;
+  previewMat.aoMapIntensity = mt.aoFactor;
+  const ySign = mt.flipNormalY ? -1 : 1;
+  previewMat.normalScale.set(mt.normalStrength, mt.normalStrength * ySign);
   ["map", "aoMap", "roughnessMap", "normalMap", "bumpMap", "metalnessMap", "specularIntensityMap"].forEach((k) => {
     if (previewMat[k]) {
-      previewMat[k].repeat.set(state.tiling, state.tiling);
+      previewMat[k].repeat.set(mt.tiling, mt.tiling);
     }
   });
 }
@@ -400,7 +452,6 @@ async function processThumbQueue() {
       const dataUrl = thumbRenderer.domElement.toDataURL("image/png");
       imgEl.src = dataUrl;
 
-      // Save to cache/{folder_hash}.png
       fetch("/api/cache_thumbnail", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -413,12 +464,160 @@ async function processThumbQueue() {
   thumbBusy = false;
 }
 
-// ---------- UI Rendering ----------
-function renderGallery() {
+// ---------- 3D Model Loading (Model Tab) ----------
+const gltfLoader = new GLTFLoader();
+const fbxLoader = new FBXLoader();
+const objLoader = new OBJLoader();
+const mtlLoader = new MTLLoader();
+
+function clearModelGroup() {
+  if (bboxHelper) {
+    scene.remove(bboxHelper);
+    bboxHelper.dispose?.();
+    bboxHelper = null;
+  }
+  while (modelGroup.children.length > 0) {
+    const child = modelGroup.children.pop();
+    child.traverse((node) => {
+      if (node.geometry) node.geometry.dispose();
+      if (node.material) {
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        mats.forEach((m) => m.dispose?.());
+      }
+    });
+  }
+}
+
+function applyModelWireframe(enabled) {
+  modelGroup.traverse((node) => {
+    if (node.isMesh && node.material) {
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      mats.forEach((m) => {
+        m.wireframe = enabled;
+      });
+    }
+  });
+}
+
+function normalizeLoadedModel(rootObj) {
+  const fallbackMat = new THREE.MeshStandardMaterial({
+    color: 0x9aa3b2,
+    roughness: 0.65,
+    metalness: 0.1,
+  });
+
+  rootObj.traverse((node) => {
+    if (node.isMesh) {
+      node.castShadow = true;
+      node.receiveShadow = true;
+      if (!node.material) {
+        node.material = fallbackMat.clone();
+      } else {
+        const mats = Array.isArray(node.material) ? node.material : [node.material];
+        node.material = mats.map((m) => (m ? m : fallbackMat.clone()));
+        if (node.material.length === 1) node.material = node.material[0];
+      }
+    }
+  });
+
+  modelGroup.add(rootObj);
+  applyModelWireframe(state.modelTab.wireframe);
+
+  const box = new THREE.Box3().setFromObject(rootObj);
+  if (!box.isEmpty()) {
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
+
+    // Place bottom on grid plane (-1.02) or keep origin-centered horizontally
+    rootObj.position.x -= center.x;
+    rootObj.position.z -= center.z;
+    rootObj.position.y -= box.min.y + 1.02;
+
+    const updatedBox = new THREE.Box3().setFromObject(rootObj);
+    bboxHelper = new THREE.Box3Helper(updatedBox, 0x4f8cff);
+    bboxHelper.visible = state.activeTab === "model" && state.modelTab.showBBox;
+    scene.add(bboxHelper);
+
+    const maxDim = Math.max(size.x, size.y, size.z, 0.5);
+    const updatedCenter = new THREE.Vector3();
+    updatedBox.getCenter(updatedCenter);
+    const dist = maxDim * 1.9;
+    camera.position.set(updatedCenter.x + dist * 0.75, updatedCenter.y + dist * 0.55, updatedCenter.z + dist * 0.75);
+    controls.target.copy(updatedCenter);
+    controls.update();
+
+    state.modelTab.sizeMetersText = `${size.x.toFixed(2)} × ${size.y.toFixed(2)} × ${size.z.toFixed(2)} m`;
+  } else {
+    state.modelTab.sizeMetersText = "측정 불가";
+  }
+
+  el.modelSizeVal.textContent = state.modelTab.sizeMetersText;
+  el.vpMatMeta.textContent = `${state.modelTab.selected?.ext?.toUpperCase() || ""} · ${state.modelTab.sizeMetersText}`;
+}
+
+async function loadModelToViewport(modelAsset) {
+  if (!modelAsset) return;
+  clearModelGroup();
+  el.vpMatTitle.textContent = modelAsset.filename;
+  el.vpMatMeta.textContent = `${modelAsset.ext.toUpperCase()} 모델 로딩 중...`;
+  state.modelTab.sizeMetersText = "-";
+  el.modelSizeVal.textContent = "-";
+
+  if (modelAsset.preview_mode === "blender_only" || !modelAsset.preview_url) {
+    el.vpMatMeta.textContent = "USD 포맷 — 웹 뷰어 미리보기 미지원 (Blender 직접 반입 가능)";
+    return;
+  }
+
+  el.vpLoading.textContent = modelAsset.ext === ".blend" ? ".blend → .glb 변환 및 로딩 중..." : "3D 모델 로딩 중...";
+  el.vpLoading.classList.remove("hidden");
+
+  try {
+    if (modelAsset.ext === ".blend") {
+      const resp = await fetch(modelAsset.preview_url);
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || `.blend 변환 실패 (${resp.status})`);
+      }
+      const buf = await resp.arrayBuffer();
+      const gltf = await gltfLoader.parseAsync(buf, "");
+      normalizeLoadedModel(gltf.scene);
+    } else if (modelAsset.format_group === "glb") {
+      const gltf = await gltfLoader.loadAsync(modelAsset.preview_url);
+      normalizeLoadedModel(gltf.scene);
+    } else if (modelAsset.format_group === "fbx") {
+      const fbx = await fbxLoader.loadAsync(modelAsset.preview_url);
+      normalizeLoadedModel(fbx);
+    } else if (modelAsset.format_group === "obj") {
+      if (modelAsset.mtl_url) {
+        const mtlBase = modelAsset.mtl_url.substring(0, modelAsset.mtl_url.lastIndexOf("/") + 1);
+        mtlLoader.setResourcePath(mtlBase);
+        const materials = await mtlLoader.loadAsync(modelAsset.mtl_url);
+        materials.preload();
+        objLoader.setMaterials(materials);
+      } else {
+        objLoader.setMaterials(null);
+      }
+      const obj = await objLoader.loadAsync(modelAsset.preview_url);
+      normalizeLoadedModel(obj);
+    }
+  } catch (err) {
+    console.error("Model load error:", err);
+    el.vpMatMeta.textContent = `미리보기 실패: ${err.message}`;
+    appendModelLog(`[WARN] 미리보기 실패: ${err.message}`, true);
+  } finally {
+    el.vpLoading.classList.add("hidden");
+  }
+}
+
+// ---------- UI Rendering (Material Tab) ----------
+function renderMaterialGallery() {
+  const mt = state.materialTab;
   const q = el.searchInput.value.trim().toLowerCase();
   const f = el.filterSelect.value;
 
-  state.filtered = state.materials.filter((m) => {
+  mt.filtered = mt.materials.filter((m) => {
     if (q && !m.name.toLowerCase().includes(q)) return false;
     const complete = m.has_basecolor && m.has_roughness && m.has_normal;
     if (f === "complete" && !complete) return false;
@@ -426,10 +625,10 @@ function renderGallery() {
     return true;
   });
 
-  el.galleryCount.textContent = String(state.filtered.length);
+  el.galleryCount.textContent = String(mt.filtered.length);
   el.galleryGrid.innerHTML = "";
 
-  if (state.filtered.length === 0) {
+  if (mt.filtered.length === 0) {
     el.galleryGrid.innerHTML = `<div class="empty-state">표시할 PBR 재질이 없습니다.</div>`;
     return;
   }
@@ -446,9 +645,9 @@ function renderGallery() {
     metallic: "MTL",
   };
 
-  for (const matSet of state.filtered) {
+  for (const matSet of mt.filtered) {
     const card = document.createElement("div");
-    card.className = "mat-card" + (state.selected?.id === matSet.id ? " active" : "");
+    card.className = "mat-card" + (mt.selected?.id === matSet.id ? " active" : "");
 
     const thumbWrap = document.createElement("div");
     thumbWrap.className = "mat-thumb-wrap";
@@ -495,7 +694,13 @@ function renderGallery() {
   processThumbQueue();
 }
 
-function renderInspector(matSet) {
+function renderMaterialInspector(matSet) {
+  if (!matSet) {
+    el.prefixBadge.textContent = "-";
+    el.importBlenderBtn.disabled = true;
+    el.viewScriptBtn.disabled = true;
+    return;
+  }
   el.prefixBadge.textContent = matSet.prefix;
   el.importBlenderBtn.disabled = false;
   el.viewScriptBtn.disabled = false;
@@ -536,15 +741,229 @@ function renderInspector(matSet) {
 }
 
 function selectMaterial(matSet) {
-  state.selected = matSet;
-  renderGallery();
-  renderInspector(matSet);
+  state.materialTab.selected = matSet;
+  renderMaterialGallery();
+  renderMaterialInspector(matSet);
   applyMaterialToViewport(matSet);
 }
 
+// ---------- UI Rendering (Model Tab) ----------
+function appendModelLog(msg, isWarn = false) {
+  state.modelTab.logs.unshift({ msg, isWarn });
+  if (state.modelTab.logs.length > 20) state.modelTab.logs.pop();
+  if (state.activeTab === "model") {
+    renderModelLogs(state.modelTab.selected);
+  }
+}
+
+function renderModelLogs(modelAsset) {
+  el.modelLogsList.innerHTML = `
+    <div class="log-item info">격리 컬렉션: Imported_Assets · METRIC 1.0m 유지</div>
+    <div class="log-item info">잠금: Lighting_Rig · Architecture_Wall · ModelHouse_Floor</div>
+  `;
+  if (modelAsset && modelAsset.warnings) {
+    modelAsset.warnings.forEach((w) => {
+      const div = document.createElement("div");
+      div.className = "log-item warn";
+      div.textContent = w;
+      el.modelLogsList.appendChild(div);
+    });
+  }
+  state.modelTab.logs.forEach((entry) => {
+    const div = document.createElement("div");
+    div.className = entry.isWarn ? "log-item warn" : "log-item";
+    div.textContent = entry.msg;
+    el.modelLogsList.appendChild(div);
+  });
+}
+
+function renderModelGallery() {
+  const mt = state.modelTab;
+  const q = el.searchInput.value.trim().toLowerCase();
+  const extF = el.modelExtFilter.value;
+
+  mt.filtered = mt.models.filter((m) => {
+    if (q && !m.filename.toLowerCase().includes(q)) return false;
+    if (extF !== "all") {
+      if (extF === ".glb" && m.ext !== ".glb" && m.ext !== ".gltf") return false;
+      else if (extF === ".usd" && !m.ext.startsWith(".usd")) return false;
+      else if (extF !== ".glb" && extF !== ".usd" && m.ext !== extF) return false;
+    }
+    return true;
+  });
+
+  el.galleryCount.textContent = String(mt.filtered.length);
+  el.galleryGrid.innerHTML = "";
+
+  if (mt.filtered.length === 0) {
+    el.galleryGrid.innerHTML = `<div class="empty-state">3D 모델 폴더 또는 파일을 선택하고 [스캔]을 누르세요.</div>`;
+    return;
+  }
+
+  for (const modelAsset of mt.filtered) {
+    const card = document.createElement("div");
+    card.className = "mat-card" + (mt.selected?.id === modelAsset.id ? " active" : "");
+
+    const thumbWrap = document.createElement("div");
+    thumbWrap.className = "mat-thumb-wrap";
+    thumbWrap.innerHTML = `
+      <div class="model-thumb-preview">
+        <span class="model-ext-badge">${modelAsset.ext.replace(".", "").toUpperCase()}</span>
+        <span class="model-sub-ext">${(modelAsset.size_bytes / 1024).toFixed(1)} KB</span>
+      </div>
+    `;
+
+    const body = document.createElement("div");
+    body.className = "mat-card-body";
+    const title = document.createElement("div");
+    title.className = "mat-title";
+    title.title = modelAsset.file_path;
+    title.textContent = modelAsset.filename;
+
+    const badges = document.createElement("div");
+    badges.className = "mat-badges";
+
+    const fmtChip = document.createElement("span");
+    fmtChip.className = "map-chip";
+    fmtChip.textContent = modelAsset.format_group.toUpperCase();
+    badges.appendChild(fmtChip);
+
+    if (modelAsset.has_mtl) {
+      const mtlChip = document.createElement("span");
+      mtlChip.className = "map-chip ok";
+      mtlChip.textContent = "MTL";
+      badges.appendChild(mtlChip);
+    }
+    if (modelAsset.has_textures) {
+      const texChip = document.createElement("span");
+      texChip.className = "map-chip ok";
+      texChip.textContent = `TEX ${modelAsset.texture_count}`;
+      badges.appendChild(texChip);
+    } else if (modelAsset.ext !== ".glb") {
+      const noTexChip = document.createElement("span");
+      noTexChip.className = "map-chip warn";
+      noTexChip.textContent = "NO TEX";
+      badges.appendChild(noTexChip);
+    }
+
+    body.appendChild(title);
+    body.appendChild(badges);
+    card.appendChild(thumbWrap);
+    card.appendChild(body);
+
+    card.addEventListener("click", () => selectModel(modelAsset));
+    el.galleryGrid.appendChild(card);
+  }
+}
+
+function renderModelInspector(modelAsset) {
+  if (!modelAsset) {
+    el.prefixBadge.textContent = "-";
+    el.modelFormatVal.textContent = "-";
+    el.modelSizeVal.textContent = "-";
+    el.importBlenderBtn.disabled = true;
+    el.viewScriptBtn.disabled = true;
+    renderModelLogs(null);
+    return;
+  }
+
+  el.prefixBadge.textContent = modelAsset.ext.replace(".", "").toUpperCase();
+  el.modelFormatVal.textContent = `${modelAsset.ext} (${modelAsset.format_group})`;
+  el.modelSizeVal.textContent = state.modelTab.sizeMetersText;
+  el.modelCollectionVal.textContent = state.modelTab.collectionName;
+  el.importBlenderBtn.disabled = false;
+  el.viewScriptBtn.disabled = false;
+  renderModelLogs(modelAsset);
+}
+
+function selectModel(modelAsset) {
+  state.modelTab.selected = modelAsset;
+  renderModelGallery();
+  renderModelInspector(modelAsset);
+  loadModelToViewport(modelAsset);
+}
+
+// ---------- Tab Switching (Independent State Preservation) ----------
+function switchTab(nextTab) {
+  if (state.activeTab === nextTab) return;
+
+  // Save outgoing tab state
+  const prevState = state.activeTab === "material" ? state.materialTab : state.modelTab;
+  prevState.folderPath = el.folderInput.value;
+  prevState.searchQuery = el.searchInput.value;
+  prevState.cameraPos = [camera.position.x, camera.position.y, camera.position.z];
+  prevState.cameraTarget = [controls.target.x, controls.target.y, controls.target.z];
+
+  state.activeTab = nextTab;
+  const isModel = nextTab === "model";
+
+  el.tabMaterialBtn.classList.toggle("active", !isModel);
+  el.tabMaterialBtn.setAttribute("aria-selected", String(!isModel));
+  el.tabModelBtn.classList.toggle("active", isModel);
+  el.tabModelBtn.setAttribute("aria-selected", String(isModel));
+
+  // Header controls
+  el.pickFileBtn.classList.toggle("hidden", !isModel);
+  el.sampleBtn.classList.toggle("hidden", isModel);
+  el.filterSelect.classList.toggle("hidden", isModel);
+  el.modelExtFilter.classList.toggle("hidden", !isModel);
+
+  // Viewport toolbars & 3D groups
+  el.meshSelector.classList.toggle("hidden", isModel);
+  el.modelTools.classList.toggle("hidden", !isModel);
+  previewGroup.visible = !isModel;
+  modelGroup.visible = isModel;
+  if (bboxHelper) bboxHelper.visible = isModel && state.modelTab.showBBox;
+
+  // Inspector panels
+  el.materialInspectorBody.classList.toggle("hidden", isModel);
+  el.modelInspectorBody.classList.toggle("hidden", !isModel);
+
+  // Restore incoming tab state
+  const nextState = isModel ? state.modelTab : state.materialTab;
+  el.folderInput.value = nextState.folderPath;
+  el.folderInput.placeholder = isModel
+    ? "3D 모델 폴더 또는 파일 경로 입력 (.glb, .fbx, .obj, .usd, .blend)..."
+    : "재질 폴더 경로 입력 또는 [폴더 선택] 클릭...";
+  el.searchInput.value = nextState.searchQuery;
+  el.searchInput.placeholder = isModel ? "모델 검색..." : "재질 검색...";
+
+  camera.position.set(...nextState.cameraPos);
+  controls.target.set(...nextState.cameraTarget);
+  controls.update();
+
+  if (isModel) {
+    el.libraryTitle.textContent = "모델 라이브러리";
+    el.inspectorTitle.textContent = "모델 인스펙터";
+    el.importBlenderBtn.textContent = "오브젝트 추가";
+    renderModelGallery();
+    renderModelInspector(state.modelTab.selected);
+    if (state.modelTab.selected) {
+      el.vpMatTitle.textContent = state.modelTab.selected.filename;
+      el.vpMatMeta.textContent = `${state.modelTab.selected.ext.toUpperCase()} · ${state.modelTab.sizeMetersText}`;
+    } else {
+      el.vpMatTitle.textContent = "선택된 모델 없음";
+      el.vpMatMeta.textContent = "드래그: 회전 · 휠: 줌 · 우클릭: 이동";
+    }
+  } else {
+    el.libraryTitle.textContent = "재질 라이브러리";
+    el.inspectorTitle.textContent = "PBR 인스펙터";
+    el.importBlenderBtn.textContent = "임포트 [PBR] 재질 블렌더 추가";
+    renderMaterialGallery();
+    renderMaterialInspector(state.materialTab.selected);
+    if (state.materialTab.selected) {
+      el.vpMatTitle.textContent = state.materialTab.selected.name;
+      el.vpMatMeta.textContent = `${state.materialTab.selected.map_count}개 맵 감지 · 접두사 ${state.materialTab.selected.prefix}`;
+    } else {
+      el.vpMatTitle.textContent = "선택된 재질 없음";
+      el.vpMatMeta.textContent = "드래그: 회전 · 휠: 줌 · 우클릭: 이동";
+    }
+  }
+}
+
 // ---------- API Calls ----------
-async function scanFolder(path, useSamples = false) {
-  el.actionStatus.textContent = "폴더 스캔 중...";
+async function scanMaterialFolder(path, useSamples = false) {
+  el.actionStatus.textContent = "재질 폴더 스캔 중...";
   const res = await fetch("/api/scan", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -555,48 +974,137 @@ async function scanFolder(path, useSamples = false) {
     el.actionStatus.textContent = data.error || "스캔 실패";
     return;
   }
-  el.folderInput.value = data.root_path;
-  state.materials = data.materials || [];
+  state.materialTab.folderPath = data.root_path;
+  if (state.activeTab === "material") el.folderInput.value = data.root_path;
+  state.materialTab.materials = data.materials || [];
   el.actionStatus.textContent = `${data.count}개 재질 폴더 로드됨`;
-  renderGallery();
-  if (state.materials.length > 0) {
-    selectMaterial(state.materials[0]);
+  renderMaterialGallery();
+  if (state.materialTab.materials.length > 0) {
+    selectMaterial(state.materialTab.materials[0]);
+  } else {
+    renderMaterialInspector(null);
   }
 }
 
-function currentBlenderPayload() {
+async function scanModels(path) {
+  if (!path || !path.trim()) {
+    el.actionStatus.textContent = "스캔할 모델 폴더 또는 파일 경로를 입력하세요.";
+    return;
+  }
+  el.actionStatus.textContent = "3D 모델 스캔 중...";
+  const res = await fetch("/api/models/scan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: path.trim(), ext_filter: state.modelTab.extFilter }),
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    el.actionStatus.textContent = data.error || "모델 스캔 실패";
+    return;
+  }
+  state.modelTab.folderPath = data.root_path;
+  if (state.activeTab === "model") el.folderInput.value = data.root_path;
+  state.modelTab.models = data.models || [];
+  el.actionStatus.textContent = `${data.count}개 3D 모델 로드됨`;
+  renderModelGallery();
+  if (state.modelTab.models.length > 0) {
+    selectModel(state.modelTab.models[0]);
+  } else {
+    state.modelTab.selected = null;
+    clearModelGroup();
+    renderModelInspector(null);
+  }
+}
+
+function currentMaterialPayload() {
+  const mt = state.materialTab;
   return {
-    folder_path: state.selected.folder_path,
-    ao_factor: state.aoFactor,
-    use_cavity: state.useCavity,
-    flip_normal_y: state.flipNormalY,
-    use_bump_with_normal: state.useBumpAux,
-    use_specular: state.useSpecular,
+    folder_path: mt.selected.folder_path,
+    ao_factor: mt.aoFactor,
+    use_cavity: mt.useCavity,
+    flip_normal_y: mt.flipNormalY,
+    use_bump_with_normal: mt.useBumpAux,
+    use_specular: mt.useSpecular,
+  };
+}
+
+function currentObjectPayload() {
+  const mt = state.modelTab;
+  return {
+    file_path: mt.selected.file_path,
+    ext: mt.selected.ext,
+    collection_name: mt.collectionName,
+    place_at_cursor: mt.placeAtCursor,
+    scale_mode: "m_normalized_1to1",
+    deduplicate_materials: mt.deduplicateMaterials,
+    skip_glass_normal_fix: mt.skipGlassNormalFix,
   };
 }
 
 // ---------- Event Listeners ----------
+el.tabMaterialBtn.addEventListener("click", () => switchTab("material"));
+el.tabModelBtn.addEventListener("click", () => switchTab("model"));
+
 el.pickFolderBtn.addEventListener("click", async () => {
   const res = await fetch("/api/pick-folder", { method: "POST", body: "{}" });
   const data = await res.json();
   if (data.path) {
     el.folderInput.value = data.path;
-    await scanFolder(data.path, false);
+    if (state.activeTab === "material") await scanMaterialFolder(data.path, false);
+    else await scanModels(data.path);
   }
 });
 
-el.scanBtn.addEventListener("click", () => scanFolder(el.folderInput.value, false));
-el.sampleBtn.addEventListener("click", () => scanFolder("", true));
-el.searchInput.addEventListener("input", renderGallery);
-el.filterSelect.addEventListener("change", renderGallery);
+el.pickFileBtn.addEventListener("click", async () => {
+  const res = await fetch("/api/pick-model-file", { method: "POST", body: "{}" });
+  const data = await res.json();
+  if (data.path) {
+    el.folderInput.value = data.path;
+    await scanModels(data.path);
+  }
+});
+
+el.scanBtn.addEventListener("click", () => {
+  if (state.activeTab === "material") scanMaterialFolder(el.folderInput.value, false);
+  else scanModels(el.folderInput.value);
+});
+
+el.sampleBtn.addEventListener("click", () => scanMaterialFolder("", true));
+
+el.searchInput.addEventListener("input", () => {
+  if (state.activeTab === "material") renderMaterialGallery();
+  else renderModelGallery();
+});
+
+el.filterSelect.addEventListener("change", () => {
+  state.materialTab.filterValue = el.filterSelect.value;
+  renderMaterialGallery();
+});
+
+el.modelExtFilter.addEventListener("change", () => {
+  state.modelTab.extFilter = el.modelExtFilter.value;
+  renderModelGallery();
+});
 
 el.meshSelector.addEventListener("click", (e) => {
   const btn = e.target.closest(".tool-btn");
   if (!btn) return;
   el.meshSelector.querySelectorAll(".tool-btn").forEach((b) => b.classList.remove("active"));
   btn.classList.add("active");
-  state.meshType = btn.dataset.mesh;
-  buildPreviewMesh(state.meshType);
+  state.materialTab.meshType = btn.dataset.mesh;
+  buildPreviewMesh(state.materialTab.meshType);
+});
+
+el.toggleBBoxBtn.addEventListener("click", () => {
+  state.modelTab.showBBox = !state.modelTab.showBBox;
+  el.toggleBBoxBtn.classList.toggle("active", state.modelTab.showBBox);
+  if (bboxHelper) bboxHelper.visible = state.activeTab === "model" && state.modelTab.showBBox;
+});
+
+el.toggleWireBtn.addEventListener("click", () => {
+  state.modelTab.wireframe = !state.modelTab.wireframe;
+  el.toggleWireBtn.classList.toggle("active", state.modelTab.wireframe);
+  applyModelWireframe(state.modelTab.wireframe);
 });
 
 el.lightPreset.addEventListener("change", () => {
@@ -611,61 +1119,115 @@ el.toggleGridBtn.addEventListener("click", () => {
 });
 
 el.resetCamBtn.addEventListener("click", () => {
-  camera.position.set(2.3, 1.45, 2.5);
-  controls.target.set(0, 0.1, 0);
+  if (state.activeTab === "material") {
+    camera.position.set(2.3, 1.45, 2.5);
+    controls.target.set(0, 0.1, 0);
+  } else {
+    camera.position.set(3.2, 2.0, 3.2);
+    controls.target.set(0, 0.5, 0);
+  }
   controls.update();
 });
 
 el.aoSlider.addEventListener("input", () => {
-  state.aoFactor = parseFloat(el.aoSlider.value);
-  el.aoVal.textContent = state.aoFactor.toFixed(2);
+  state.materialTab.aoFactor = parseFloat(el.aoSlider.value);
+  el.aoVal.textContent = state.materialTab.aoFactor.toFixed(2);
   updateLiveShaderUniforms();
 });
 
 el.nrmSlider.addEventListener("input", () => {
-  state.normalStrength = parseFloat(el.nrmSlider.value);
-  el.nrmVal.textContent = state.normalStrength.toFixed(2);
+  state.materialTab.normalStrength = parseFloat(el.nrmSlider.value);
+  el.nrmVal.textContent = state.materialTab.normalStrength.toFixed(2);
   updateLiveShaderUniforms();
 });
 
 el.tileSlider.addEventListener("input", () => {
-  state.tiling = parseInt(el.tileSlider.value, 10);
-  el.tileVal.textContent = `${state.tiling}x`;
+  state.materialTab.tiling = parseInt(el.tileSlider.value, 10);
+  el.tileVal.textContent = `${state.materialTab.tiling}x`;
   updateLiveShaderUniforms();
 });
 
 el.flipNormalY.addEventListener("change", () => {
-  state.flipNormalY = el.flipNormalY.checked;
+  state.materialTab.flipNormalY = el.flipNormalY.checked;
   updateLiveShaderUniforms();
 });
 
 [el.useBumpAux, el.useCavity, el.useSpecular].forEach((chk) => {
   chk.addEventListener("change", () => {
-    state.useBumpAux = el.useBumpAux.checked;
-    state.useCavity = el.useCavity.checked;
-    state.useSpecular = el.useSpecular.checked;
-    if (state.selected) applyMaterialToViewport(state.selected);
+    state.materialTab.useBumpAux = el.useBumpAux.checked;
+    state.materialTab.useCavity = el.useCavity.checked;
+    state.materialTab.useSpecular = el.useSpecular.checked;
+    if (state.materialTab.selected) applyMaterialToViewport(state.materialTab.selected);
   });
+});
+
+el.placeAtCursorChk.addEventListener("change", () => {
+  state.modelTab.placeAtCursor = el.placeAtCursorChk.checked;
+});
+el.skipGlassNormalChk.addEventListener("change", () => {
+  state.modelTab.skipGlassNormalFix = el.skipGlassNormalChk.checked;
+});
+el.dedupMaterialsChk.addEventListener("change", () => {
+  state.modelTab.deduplicateMaterials = el.dedupMaterialsChk.checked;
 });
 
 el.importBlenderBtn.addEventListener("click", async () => {
-  if (!state.selected) return;
-  el.actionStatus.textContent = "BlenderMCP(127.0.0.1:9877)로 전송 중...";
-  const res = await fetch("/api/blender/import", {
+  if (state.activeTab === "material") {
+    if (!state.materialTab.selected) return;
+    el.actionStatus.textContent = "BlenderMCP(127.0.0.1:9877)로 재질 전송 중...";
+    const res = await fetch("/api/blender/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(currentMaterialPayload()),
+    });
+    const data = await res.json();
+    el.actionStatus.textContent = data.ok ? "Blender 재질 임포트 성공!" : (data.error || "전송 실패");
+    return;
+  }
+
+  if (!state.modelTab.selected) return;
+  el.actionStatus.textContent = "BlenderMCP(127.0.0.1:9877)로 오브젝트 반입 중...";
+  const res = await fetch("/api/blender/import-object", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(currentBlenderPayload()),
+    body: JSON.stringify(currentObjectPayload()),
   });
   const data = await res.json();
-  el.actionStatus.textContent = data.ok ? "Blender 임포트 성공!" : (data.error || "전송 실패");
+  if (data.ok) {
+    const count = (data.imported_objects || []).length;
+    el.actionStatus.textContent = `오브젝트 추가 완료 (${count}개 → Imported_Assets)`;
+    appendModelLog(`반입 완료: ${(data.imported_objects || []).join(", ") || state.modelTab.selected.filename}`);
+    if (data.missing_textures && data.missing_textures.length > 0) {
+      appendModelLog(`[WARN] 누락 텍스처 ${data.missing_textures.length}건`, true);
+    }
+  } else {
+    const warnMsg = `[WARN] 브리지(127.0.0.1:9877) 미응답 — [bpy 노드 스크립트 보기 / 복사]를 사용해 수동 실행하세요.`;
+    el.actionStatus.textContent = warnMsg;
+    appendModelLog(warnMsg, true);
+  }
 });
 
 el.viewScriptBtn.addEventListener("click", async () => {
-  if (!state.selected) return;
-  const res = await fetch("/api/blender/script", {
+  if (state.activeTab === "material") {
+    if (!state.materialTab.selected) return;
+    const res = await fetch("/api/blender/script", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(currentMaterialPayload()),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      el.scriptCode.textContent = data.script;
+      el.scriptModal.classList.remove("hidden");
+    }
+    return;
+  }
+
+  if (!state.modelTab.selected) return;
+  const res = await fetch("/api/blender/object-script", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(currentBlenderPayload()),
+    body: JSON.stringify(currentObjectPayload()),
   });
   const data = await res.json();
   if (data.ok) {
@@ -682,4 +1244,4 @@ el.copyScriptBtn.addEventListener("click", async () => {
 });
 
 // Auto-load sample materials on startup
-scanFolder("", true);
+scanMaterialFolder("", true);

@@ -15,9 +15,21 @@ from typing import Any, Dict, Optional
 
 from PIL import Image
 
-from .blender_bridge import build_blender_pbr_script, send_to_blender_mcp
+from .blender_bridge import (
+    build_blender_object_import_script,
+    build_blender_pbr_script,
+    convert_blend_to_glb_cached,
+    import_object_to_blender,
+    send_to_blender_mcp,
+)
 from .sample_materials import ensure_sample_materials
-from .scanner import IMAGE_EXTENSIONS, scan_directory_tree, scan_material_folder
+from .scanner import (
+    IMAGE_EXTENSIONS,
+    MODEL_EXTENSIONS,
+    scan_directory_tree,
+    scan_material_folder,
+    scan_model_tree,
+)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = PACKAGE_DIR / "static"
@@ -37,10 +49,45 @@ def _pick_folder_dialog() -> str:
     root.withdraw()
     root.attributes("-topmost", True)
     try:
-        selected = filedialog.askdirectory(title="PBR 재질 폴더 선택")
+        selected = filedialog.askdirectory(title="PBR 재질 / 모델 폴더 선택")
         return selected or ""
     finally:
         root.destroy()
+
+
+def _pick_model_file_dialog() -> str:
+    """Open a native OS file selection dialog for 3D models."""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        selected = filedialog.askopenfilename(
+            title="3D 모델 파일 선택",
+            filetypes=[
+                ("3D Models", "*.glb *.gltf *.fbx *.obj *.usd *.usda *.usdc *.usdz *.blend"),
+                ("glTF / GLB", "*.glb *.gltf"),
+                ("FBX", "*.fbx"),
+                ("OBJ", "*.obj"),
+                ("USD", "*.usd *.usda *.usdc *.usdz"),
+                ("Blender", "*.blend"),
+                ("All Files", "*.*"),
+            ],
+        )
+        return selected or ""
+    finally:
+        root.destroy()
+
+
+def _encode_dir_token(folder_path: str) -> str:
+    return base64.urlsafe_b64encode(folder_path.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_dir_token(token: str) -> Path:
+    padded = token + "=" * (-len(token) % 4)
+    return Path(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")).resolve()
 
 
 class PBRViewerHandler(SimpleHTTPRequestHandler):
@@ -72,7 +119,11 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/health":
-            self._send_json({"status": "ok", "samples_dir": str(SAMPLES_DIR)})
+            self._send_json({
+                "status": "ok",
+                "samples_dir": str(SAMPLES_DIR),
+                "static_dir": str(STATIC_DIR),
+            })
             return
 
         if parsed.path == "/api/texture":
@@ -83,9 +134,23 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
             self._handle_get_cache(parsed.path.removeprefix("/api/cache/"))
             return
 
+        if parsed.path.startswith("/api/model/raw/"):
+            self._handle_get_model_raw(parsed.path.removeprefix("/api/model/raw/"))
+            return
+
+        if parsed.path == "/api/model/blend-glb":
+            self._handle_get_blend_glb(parsed.query)
+            return
+
         if parsed.path == "/":
             self.path = "/index.html"
         super().do_GET()
+
+    def end_headers(self) -> None:
+        raw_headers = b"".join(getattr(self, "_headers_buffer", [])).lower()
+        if b"cache-control:" not in raw_headers and self.path.endswith((".html", ".js", ".css")):
+            self.send_header("Cache-Control", "no-store, must-revalidate")
+        super().end_headers()
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
@@ -100,8 +165,17 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
             self._send_json({"ok": True, "path": folder})
             return
 
+        if parsed.path == "/api/pick-model-file":
+            file_path = _pick_model_file_dialog()
+            self._send_json({"ok": True, "path": file_path})
+            return
+
         if parsed.path == "/api/scan":
             self._handle_scan(body)
+            return
+
+        if parsed.path == "/api/models/scan":
+            self._handle_models_scan(body)
             return
 
         if parsed.path == "/api/cache_thumbnail":
@@ -114,6 +188,14 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/blender/import":
             self._handle_blender_import(body)
+            return
+
+        if parsed.path == "/api/blender/object-script":
+            self._handle_blender_object_script(body)
+            return
+
+        if parsed.path == "/api/blender/import-object":
+            self._handle_blender_import_object(body)
             return
 
         self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
@@ -242,6 +324,143 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
         result["script"] = script
         self._send_json(result)
 
+    def _handle_models_scan(self, body: Dict[str, Any]) -> None:
+        raw_path = str(body.get("path", "")).strip()
+        ext_filter = str(body.get("ext_filter", "all")).strip()
+        if not raw_path:
+            self._send_json({"ok": False, "error": "스캔할 모델 폴더 또는 파일 경로를 입력하세요."}, HTTPStatus.BAD_REQUEST)
+            return
+
+        target = Path(raw_path)
+        if not target.exists():
+            self._send_json({"ok": False, "error": f"경로를 찾을 수 없습니다: {target}"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        models = scan_model_tree(target, ext_filter=ext_filter)
+        items = []
+        for m in models:
+            d = m.to_dict()
+            token = _encode_dir_token(m.folder_path)
+            encoded_name = urllib.parse.quote(m.filename)
+            if m.preview_mode == "direct":
+                d["preview_url"] = f"/api/model/raw/{token}/{encoded_name}"
+                d["mtl_url"] = f"/api/model/raw/{token}/{urllib.parse.quote(m.mtl_filename)}" if m.mtl_filename else None
+            elif m.preview_mode == "blend_cache":
+                d["preview_url"] = f"/api/model/blend-glb?path={urllib.parse.quote(m.file_path)}"
+                d["mtl_url"] = None
+            else:
+                d["preview_url"] = None
+                d["mtl_url"] = None
+            items.append(d)
+
+        self._send_json({
+            "ok": True,
+            "root_path": str(target.resolve()),
+            "count": len(items),
+            "models": items,
+        })
+
+    def _handle_get_model_raw(self, sub_path: str) -> None:
+        parts = sub_path.split("/", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            self._send_json({"ok": False, "error": "Invalid model resource path"}, HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            base_dir = _decode_dir_token(parts[0])
+        except Exception:
+            self._send_json({"ok": False, "error": "Invalid directory token"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        rel = urllib.parse.unquote(parts[1]).lstrip("/\\")
+        target = (base_dir / rel).resolve()
+        try:
+            target.relative_to(base_dir)
+        except ValueError:
+            self._send_json({"ok": False, "error": "Forbidden path"}, HTTPStatus.FORBIDDEN)
+            return
+
+        if not target.is_file():
+            self._send_json({"ok": False, "error": f"File not found: {rel}"}, HTTPStatus.NOT_FOUND)
+            return
+
+        ext = target.suffix.lower()
+        allowed = MODEL_EXTENSIONS | IMAGE_EXTENSIONS | {".mtl", ".bin"}
+        if ext not in allowed:
+            self._send_json({"ok": False, "error": "Unsupported file type"}, HTTPStatus.FORBIDDEN)
+            return
+
+        data = target.read_bytes()
+        mime_map = {
+            ".glb": "model/gltf-binary",
+            ".gltf": "model/gltf+json",
+            ".obj": "text/plain; charset=utf-8",
+            ".mtl": "text/plain; charset=utf-8",
+            ".fbx": "application/octet-stream",
+            ".bin": "application/octet-stream",
+        }
+        mime = mime_map.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle_get_blend_glb(self, query: str) -> None:
+        params = urllib.parse.parse_qs(query)
+        raw_path = params.get("path", [""])[0]
+        if not raw_path:
+            self._send_json({"ok": False, "error": "Missing path"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        res = convert_blend_to_glb_cached(Path(raw_path), CACHE_DIR)
+        if not res.get("ok"):
+            self._send_json(res, HTTPStatus.UNPROCESSABLE_ENTITY)
+            return
+
+        glb_path = Path(res["glb_path"])
+        data = glb_path.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "model/gltf-binary")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle_blender_object_script(self, body: Dict[str, Any]) -> None:
+        file_path = str(body.get("file_path", "")).strip()
+        if not file_path or not Path(file_path).is_file():
+            self._send_json({"ok": False, "error": "유효한 3D 모델 파일이 아닙니다."}, HTTPStatus.BAD_REQUEST)
+            return
+        script = build_blender_object_import_script(
+            file_path=file_path,
+            ext=str(body.get("ext", "")),
+            collection_name=str(body.get("collection_name", "Imported_Assets")),
+            place_at_cursor=bool(body.get("place_at_cursor", True)),
+            scale_mode=str(body.get("scale_mode", "m_normalized_1to1")),
+            deduplicate_materials=bool(body.get("deduplicate_materials", True)),
+            skip_glass_normal_fix=bool(body.get("skip_glass_normal_fix", True)),
+        )
+        self._send_json({"ok": True, "script": script})
+
+    def _handle_blender_import_object(self, body: Dict[str, Any]) -> None:
+        file_path = str(body.get("file_path", "")).strip()
+        if not file_path or not Path(file_path).is_file():
+            self._send_json({"ok": False, "error": "유효한 3D 모델 파일이 아닙니다."}, HTTPStatus.BAD_REQUEST)
+            return
+        result = import_object_to_blender(
+            file_path=file_path,
+            ext=str(body.get("ext", "")),
+            collection_name=str(body.get("collection_name", "Imported_Assets")),
+            place_at_cursor=bool(body.get("place_at_cursor", True)),
+            scale_mode=str(body.get("scale_mode", "m_normalized_1to1")),
+            deduplicate_materials=bool(body.get("deduplicate_materials", True)),
+            skip_glass_normal_fix=bool(body.get("skip_glass_normal_fix", True)),
+            host=str(body.get("host", "127.0.0.1")),
+            port=int(body.get("port", 9877)),
+        )
+        self._send_json(result)
+
 
 def create_server(host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
     """Create a configured ThreadingHTTPServer instance."""
@@ -255,6 +474,11 @@ def run_server(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = T
     server = create_server(host=host, port=port)
     url = f"http://{host}:{port}"
     print(f"[PBR Viewer] Server running at {url}")
+    print(f"[PBR Viewer] Serving static dir: {STATIC_DIR}")
+    for fname in ("index.html", "app.js", "styles.css"):
+        fpath = STATIC_DIR / fname
+        if fpath.is_file():
+            print(f"[PBR Viewer]   {fname}: mtime={fpath.stat().st_mtime:.3f} ({fpath.stat().st_size} bytes)")
     if open_browser:
         import webbrowser
 

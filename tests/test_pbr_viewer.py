@@ -4,12 +4,23 @@ import json
 import tempfile
 import threading
 import unittest
+import urllib.parse
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
-from pbr_viewer.blender_bridge import build_blender_pbr_script
+from pbr_viewer.blender_bridge import (
+    build_blender_object_import_script,
+    build_blender_pbr_script,
+    import_object_to_blender,
+)
 from pbr_viewer.sample_materials import ensure_sample_materials
-from pbr_viewer.scanner import classify_filename, scan_directory_tree, scan_material_folder
+from pbr_viewer.scanner import (
+    classify_filename,
+    scan_directory_tree,
+    scan_material_folder,
+    scan_model_tree,
+)
 from pbr_viewer.server import create_server
 
 
@@ -99,9 +110,127 @@ class TestHTTPServer(unittest.TestCase):
                 script_data = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(script_data["ok"])
                 self.assertIn("ShaderNodeBsdfPrincipled", script_data["script"])
+
+            # Model scan & raw serving & object script endpoints
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                (tmp_dir / "chair.obj").write_text("mtllib chair.mtl\nv 0 0 0\n", encoding="utf-8")
+                (tmp_dir / "chair.mtl").write_text("newmtl Wood\n", encoding="utf-8")
+                (tmp_dir / "sofa.glb").write_bytes(b"glTF\x02\x00\x00\x00")
+
+                req_models = urllib.request.Request(
+                    f"{base}/api/models/scan",
+                    data=json.dumps({"path": str(tmp_dir), "ext_filter": "all"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_models) as resp:
+                    models_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(models_data["ok"])
+                    self.assertEqual(models_data["count"], 2)
+                    obj_item = next(m for m in models_data["models"] if m["ext"] == ".obj")
+                    self.assertTrue(obj_item["has_mtl"])
+                    self.assertIn("/api/model/raw/", obj_item["preview_url"])
+
+                with urllib.request.urlopen(f"{base}{obj_item['preview_url']}") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("mtllib chair.mtl", resp.read().decode("utf-8"))
+
+                req_obj_script = urllib.request.Request(
+                    f"{base}/api/blender/object-script",
+                    data=json.dumps({
+                        "file_path": obj_item["file_path"],
+                        "ext": ".obj",
+                        "collection_name": "Imported_Assets",
+                        "place_at_cursor": True,
+                        "skip_glass_normal_fix": True,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_obj_script) as resp:
+                    obj_script_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(obj_script_data["ok"])
+                    self.assertIn("bpy.ops.wm.obj_import", obj_script_data["script"])
+                    self.assertIn("Imported_Assets", obj_script_data["script"])
         finally:
             server.shutdown()
             server.server_close()
+
+
+class TestModelImport(unittest.TestCase):
+    def test_scan_model_tree_and_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.glb").write_bytes(b"glTF")
+            (root / "b.fbx").write_bytes(b"Kaydara")
+            (root / "c.obj").write_text("v 0 0 0\n", encoding="utf-8")
+            (root / "c.mtl").write_text("newmtl m\n", encoding="utf-8")
+            (root / "d.usd").write_text("#usda 1.0\n", encoding="utf-8")
+            (root / "e.blend").write_bytes(b"BLENDER")
+
+            all_models = scan_model_tree(root, ext_filter="all")
+            self.assertEqual(len(all_models), 5)
+            by_ext = {m.ext: m for m in all_models}
+            self.assertTrue(by_ext[".obj"].has_mtl)
+            self.assertEqual(by_ext[".blend"].preview_mode, "blend_cache")
+            self.assertEqual(by_ext[".usd"].preview_mode, "blender_only")
+
+            only_fbx = scan_model_tree(root, ext_filter=".fbx")
+            self.assertEqual([m.filename for m in only_fbx], ["b.fbx"])
+
+    def test_object_import_script_branches_and_protection(self) -> None:
+        cases = [
+            (".glb", "bpy.ops.import_scene.gltf"),
+            (".gltf", "bpy.ops.import_scene.gltf"),
+            (".fbx", "bpy.ops.import_scene.fbx"),
+            (".obj", "bpy.ops.wm.obj_import"),
+            (".usd", "bpy.ops.wm.usd_import"),
+            (".blend", "bpy.data.libraries.load"),
+        ]
+        for ext, expected_op in cases:
+            script = build_blender_object_import_script(f"C:/models/test{ext}", ext=ext)
+            self.assertIn(expected_op, script)
+            self.assertIn("Imported_Assets", script)
+            self.assertIn("Lighting_Rig", script)
+            self.assertIn("Architecture_Wall", script)
+            self.assertIn("ModelHouse_Floor", script)
+            self.assertIn("Translucent_Glass_Blue", script)
+            self.assertIn("m_normalized_1to1", script)
+            compile(script, f"<generated_obj_{ext}>", "exec")
+
+    def test_import_object_to_blender_payload_and_response(self) -> None:
+        mocked_reply = {
+            "ok": True,
+            "response": '__IMPORT_RESULT__:{"imported_objects": ["Chair_01"], "missing_textures": ["tex/wood.png"], "warnings": ["누락 텍스처 1건 감지"], "bridge_reload_status": "ok"}',
+        }
+        with patch("pbr_viewer.blender_bridge.send_to_blender_mcp", return_value=mocked_reply) as mock_send:
+            res = import_object_to_blender(
+                file_path="C:/models/chair.glb",
+                ext=".glb",
+                collection_name="Imported_Assets",
+                place_at_cursor=True,
+                scale_mode="m_normalized_1to1",
+                deduplicate_materials=True,
+                skip_glass_normal_fix=True,
+            )
+            self.assertTrue(mock_send.called)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["payload"]["collection_name"], "Imported_Assets")
+            self.assertEqual(res["payload"]["scale_mode"], "m_normalized_1to1")
+            self.assertTrue(res["payload"]["place_at_cursor"])
+            self.assertTrue(res["payload"]["deduplicate_materials"])
+            self.assertTrue(res["payload"]["skip_glass_normal_fix"])
+            self.assertEqual(res["imported_objects"], ["Chair_01"])
+            self.assertEqual(res["missing_textures"], ["tex/wood.png"])
+            self.assertEqual(res["bridge_reload_status"], "ok")
+
+    def test_ui_html_has_tabs_and_disabled_action_button(self) -> None:
+        html = (Path(__file__).resolve().parent.parent / "pbr_viewer" / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-tab="material"', html)
+        self.assertIn('data-tab="model"', html)
+        self.assertIn('id="importBlenderBtn" class="btn btn-accent full-width" disabled', html)
+        self.assertIn("Imported_Assets", html)
 
 
 if __name__ == "__main__":
