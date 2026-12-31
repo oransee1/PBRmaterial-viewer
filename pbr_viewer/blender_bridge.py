@@ -257,6 +257,7 @@ def build_blender_object_import_script(
     scale_mode: str = "m_normalized_1to1",
     deduplicate_materials: bool = True,
     skip_glass_normal_fix: bool = True,
+    offset_xyz: Optional[List[float]] = None,
 ) -> str:
     """Generate a self-contained Blender 5.2.1 LTS bpy script to import a 3D model."""
     resolved_ext = (ext or Path(file_path).suffix).lower()
@@ -280,6 +281,7 @@ PLACE_AT_CURSOR = {bool(place_at_cursor)!r}
 SCALE_MODE = {str(scale_mode or "m_normalized_1to1")!r}
 DEDUPLICATE_MATERIALS = {bool(deduplicate_materials)!r}
 SKIP_GLASS_NORMAL_FIX = {bool(skip_glass_normal_fix)!r}
+OFFSET_XYZ = {[float(v) for v in offset_xyz] if offset_xyz and len(offset_xyz) == 3 else [0.0, 0.0, 0.0]!r}
 
 PROTECTED_OBJECTS = set({protected_objs!r})
 PROTECTED_MATERIALS = set({protected_mats!r})
@@ -421,6 +423,12 @@ def run():
             for r in roots:
                 r.location = r.location + delta
 
+    if any(abs(v) > 1e-6 for v in OFFSET_XYZ) and safe_objs:
+        roots = [o for o in safe_objs if o.parent not in safe_objs]
+        off_vec = Vector((OFFSET_XYZ[0], OFFSET_XYZ[1], OFFSET_XYZ[2]))
+        for r in roots:
+            r.location = r.location + off_vec
+
     if DEDUPLICATE_MATERIALS and safe_objs:
         _deduplicate_materials(safe_objs)
 
@@ -469,13 +477,14 @@ def import_object_to_blender(
     scale_mode: str = "m_normalized_1to1",
     deduplicate_materials: bool = True,
     skip_glass_normal_fix: bool = True,
+    offset_xyz: Optional[List[float]] = None,
     host: str = "127.0.0.1",
     port: int = 9877,
     timeout: float = 15.0,
 ) -> Dict[str, Any]:
     """Import a local 3D model into the running Blender scene via BlenderMCP."""
     resolved_ext = (ext or Path(file_path).suffix).lower()
-    payload = {
+    payload: Dict[str, Any] = {
         "file_path": str(file_path),
         "ext": resolved_ext,
         "collection_name": collection_name or "Imported_Assets",
@@ -484,6 +493,8 @@ def import_object_to_blender(
         "deduplicate_materials": bool(deduplicate_materials),
         "skip_glass_normal_fix": bool(skip_glass_normal_fix),
     }
+    if offset_xyz is not None and len(offset_xyz) == 3:
+        payload["offset_xyz"] = [float(v) for v in offset_xyz]
     script = build_blender_object_import_script(**payload)
     mcp_res = send_to_blender_mcp(script, host=host, port=port, timeout=timeout)
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from pbr_viewer.blender_bridge import (
     build_blender_object_import_script,
@@ -19,6 +19,7 @@ def import_object_to_blender(
     scale_mode: str = "m_normalized_1to1",
     deduplicate_materials: bool = True,
     skip_glass_normal_fix: bool = True,
+    offset_xyz: Optional[List[float]] = None,
     host: str = "127.0.0.1",
     port: int = 9877,
     timeout: float = 15.0,
@@ -32,6 +33,7 @@ def import_object_to_blender(
         scale_mode=scale_mode,
         deduplicate_materials=deduplicate_materials,
         skip_glass_normal_fix=skip_glass_normal_fix,
+        offset_xyz=offset_xyz,
         host=host,
         port=port,
         timeout=timeout,

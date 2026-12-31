@@ -446,6 +446,38 @@ class TestPyQtModelTab(unittest.TestCase):
         self.assertFalse(dlg.btn_close.isHidden())
         _ = app
 
+    def test_wheel_drag_mode_default_and_offset_xyz_payload(self) -> None:
+        import os
+        import sys
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        import src.model_tab_widget as mtw
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        with patch.object(mtw, "HAS_WEBENGINE", False):
+            tab = mtw.ModelTabWidget()
+            self.assertEqual(tab._wheel_drag_mode, "object")
+            with tempfile.TemporaryDirectory() as tmp:
+                glb = Path(tmp) / "table.glb"
+                glb.write_bytes(b"glTF\x02\x00\x00\x00")
+                tab.path_input.setText(str(glb))
+                tab.scan_current_path()
+                tab._on_object_offset_changed([1.25, 0.0, -0.5])
+                self.assertEqual(tab.lbl_offset.text(), "1.25, 0.00, -0.50 m")
+                tab.chk_apply_offset.setChecked(True)
+                payload = tab.current_import_payload()
+                self.assertEqual(payload["offset_xyz"], [1.25, 0.0, -0.5])
+                script = build_blender_object_import_script(**payload)
+                self.assertIn("OFFSET_XYZ = [1.25, 0.0, -0.5]", script)
+                compile(script, "<offset_xyz_script>", "exec")
+
+        js = (Path(__file__).resolve().parent.parent / "pbr_viewer" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("MIDDLE: null", js)
+        self.assertIn("resetObjectOffset", js)
+        self.assertIn("syncWheelMode", js)
+        self.assertIn("[OBJECT_OFFSET]", js)
+        _ = app
+
 
 if __name__ == "__main__":
     unittest.main()

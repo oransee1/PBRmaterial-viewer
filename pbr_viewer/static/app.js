@@ -38,6 +38,8 @@ const state = {
     selected: null,
     showBBox: true,
     wireframe: false,
+    wheelMoveMode: "object",
+    objectOffset: [0, 0, 0],
     placeAtCursor: true,
     skipGlassNormalFix: true,
     deduplicateMaterials: true,
@@ -72,6 +74,8 @@ const el = {
   modelTools: document.getElementById("modelTools"),
   toggleBBoxBtn: document.getElementById("toggleBBoxBtn"),
   toggleWireBtn: document.getElementById("toggleWireBtn"),
+  wheelModeBtn: document.getElementById("wheelModeBtn"),
+  resetObjPosBtn: document.getElementById("resetObjPosBtn"),
   lightPreset: document.getElementById("lightPreset"),
   toggleGridBtn: document.getElementById("toggleGridBtn"),
   resetCamBtn: document.getElementById("resetCamBtn"),
@@ -125,6 +129,11 @@ const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.07;
 controls.target.set(...state.materialTab.cameraTarget);
+controls.mouseButtons = {
+  LEFT: THREE.MOUSE.ROTATE,
+  MIDDLE: null,
+  RIGHT: THREE.MOUSE.PAN,
+};
 
 const pmrem = new THREE.PMREMGenerator(renderer);
 const studioEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -476,7 +485,92 @@ const fbxLoader = new FBXLoader();
 const objLoader = new OBJLoader();
 const mtlLoader = new MTLLoader();
 
+let activeModelRoot = null;
+const modelBasePosition = new THREE.Vector3(0, 0, 0);
+let isDraggingObject = false;
+let lastPointer = { x: 0, y: 0 };
+
+function emitObjectOffset() {
+  console.info("[OBJECT_OFFSET]" + JSON.stringify({ offset: state.modelTab.objectOffset }));
+}
+
+function syncWheelMode(mode) {
+  state.modelTab.wheelMoveMode = mode === "pan" ? "pan" : "object";
+  const isObj = state.modelTab.wheelMoveMode === "object";
+  controls.mouseButtons.MIDDLE = isObj ? null : THREE.MOUSE.PAN;
+  if (el.wheelModeBtn) {
+    el.wheelModeBtn.classList.toggle("active", isObj);
+    el.wheelModeBtn.textContent = isObj ? "휠: 오브젝트 이동" : "휠: 카메라 팬";
+  }
+}
+
+function resetObjectOffset() {
+  if (!activeModelRoot) return;
+  activeModelRoot.position.copy(modelBasePosition);
+  wireOverlayGroup.position.set(0, 0, 0);
+  if (bboxHelper) {
+    bboxHelper.box.setFromObject(activeModelRoot);
+  }
+  state.modelTab.objectOffset = [0, 0, 0];
+  emitObjectOffset();
+}
+
+renderer.domElement.addEventListener("pointerdown", (e) => {
+  if (
+    e.button === 1 &&
+    state.activeTab === "model" &&
+    state.modelTab.wheelMoveMode === "object" &&
+    activeModelRoot !== null
+  ) {
+    e.preventDefault();
+    isDraggingObject = true;
+    lastPointer = { x: e.clientX, y: e.clientY };
+    renderer.domElement.setPointerCapture?.(e.pointerId);
+  }
+});
+
+renderer.domElement.addEventListener("pointermove", (e) => {
+  if (!isDraggingObject || !activeModelRoot) return;
+  const dx = e.clientX - lastPointer.x;
+  const dy = e.clientY - lastPointer.y;
+  lastPointer = { x: e.clientX, y: e.clientY };
+
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0).normalize();
+  const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1).normalize();
+  const dist = Math.max(camera.position.distanceTo(controls.target), 0.1);
+  const worldHeight = 2 * dist * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+  const factor = worldHeight / Math.max(renderer.domElement.clientHeight, 1);
+
+  const delta = new THREE.Vector3()
+    .addScaledVector(right, dx * factor)
+    .addScaledVector(up, -dy * factor);
+
+  activeModelRoot.position.add(delta);
+  wireOverlayGroup.position.add(delta);
+  if (bboxHelper) {
+    bboxHelper.box.setFromObject(activeModelRoot);
+  }
+  const off = activeModelRoot.position.clone().sub(modelBasePosition);
+  state.modelTab.objectOffset = [off.x, off.y, off.z];
+});
+
+function stopObjectDrag() {
+  if (!isDraggingObject) return;
+  isDraggingObject = false;
+  emitObjectOffset();
+}
+
+renderer.domElement.addEventListener("pointerup", stopObjectDrag);
+renderer.domElement.addEventListener("pointercancel", stopObjectDrag);
+window.addEventListener("blur", stopObjectDrag);
+
 function clearModelGroup() {
+  activeModelRoot = null;
+  isDraggingObject = false;
+  modelBasePosition.set(0, 0, 0);
+  wireOverlayGroup.position.set(0, 0, 0);
+  state.modelTab.objectOffset = [0, 0, 0];
+  emitObjectOffset();
   if (bboxHelper) {
     scene.remove(bboxHelper);
     bboxHelper.dispose?.();
@@ -604,6 +698,11 @@ function normalizeLoadedModel(rootObj, reqId = activeModelRequestId) {
   rootObj.position.x -= center.x;
   rootObj.position.z -= center.z;
   rootObj.position.y -= box.min.y + 1.02;
+  activeModelRoot = rootObj;
+  modelBasePosition.copy(rootObj.position);
+  wireOverlayGroup.position.set(0, 0, 0);
+  state.modelTab.objectOffset = [0, 0, 0];
+  emitObjectOffset();
 
   const updatedBox = new THREE.Box3().setFromObject(rootObj);
   bboxHelper = new THREE.Box3Helper(updatedBox, 0x4f8cff);
@@ -1239,6 +1338,17 @@ el.toggleWireBtn.addEventListener("click", () => {
   el.toggleWireBtn.classList.toggle("active", state.modelTab.wireframe);
   applyModelWireframe(state.modelTab.wireframe);
 });
+
+el.wheelModeBtn?.addEventListener("click", () => {
+  syncWheelMode(state.modelTab.wheelMoveMode === "object" ? "pan" : "object");
+});
+
+el.resetObjPosBtn?.addEventListener("click", () => {
+  resetObjectOffset();
+});
+
+window.setWheelModeFromQt = (mode) => syncWheelMode(mode);
+window.resetObjectOffsetFromQt = () => resetObjectOffset();
 
 el.lightPreset.addEventListener("change", () => {
   state.lightPreset = el.lightPreset.value;

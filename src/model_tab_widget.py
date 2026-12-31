@@ -60,12 +60,13 @@ CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
 if HAS_WEBENGINE:
 
     class _ModelWebPage(QWebEnginePage):
-        """Captures [LARGE_SCALE_FBX] and [MODEL_PROGRESS] console messages from the 3D viewport."""
+        """Captures [LARGE_SCALE_FBX], [OBJECT_OFFSET], and [PROGRESS_JSON] console messages."""
 
-        def __init__(self, parent: QWidget, on_large_scale, on_progress=None) -> None:  # type: ignore[no-untyped-def]
+        def __init__(self, parent: QWidget, on_large_scale, on_progress=None, on_offset=None) -> None:  # type: ignore[no-untyped-def]
             super().__init__(parent)
             self._on_large_scale = on_large_scale
             self._on_progress = on_progress
+            self._on_offset = on_offset
 
         def javaScriptConsoleMessage(self, level, message: str, lineNumber: int, sourceID: str) -> None:  # type: ignore[override]
             for prefix in ("[PROGRESS_JSON]", "[MODEL_PROGRESS]"):
@@ -78,6 +79,15 @@ if HAS_WEBENGINE:
                     except json.JSONDecodeError:
                         pass
                     return
+            if "[OBJECT_OFFSET]" in message and self._on_offset is not None:
+                raw_json = message.split("[OBJECT_OFFSET]", 1)[1].strip()
+                try:
+                    payload = json.loads(raw_json)
+                    if isinstance(payload, dict) and isinstance(payload.get("offset"), list):
+                        self._on_offset(payload["offset"])
+                except json.JSONDecodeError:
+                    pass
+                return
             if "[LARGE_SCALE_FBX]" in message and self._on_large_scale is not None:
                 self._on_large_scale(message.replace("[LARGE_SCALE_FBX]", "").strip())
             super().javaScriptConsoleMessage(level, message, lineNumber, sourceID)
@@ -126,6 +136,8 @@ class ModelTabWidget(QWidget):
         self._convert_worker: Optional[BlendConvertWorker] = None
         self._active_workers: set[BlendConvertWorker] = set()
         self._current_request_id: int = 0
+        self._wheel_drag_mode: str = "object"
+        self._object_offset: List[float] = [0.0, 0.0, 0.0]
         self.progress_dialog = ModelLoadProgressDialog(self)
         self.progress_dialog.cancel_requested.connect(self._on_progress_cancel)
         self.progress_dialog.copy_script_requested.connect(self._on_copy_script_clicked)
@@ -183,6 +195,7 @@ class ModelTabWidget(QWidget):
                 self.web_view,
                 on_large_scale=self._on_large_scale_detected,
                 on_progress=self.handle_model_progress,
+                on_offset=self._on_object_offset_changed,
             )
             self.web_view.setPage(page)
             profile = page.profile()
@@ -221,6 +234,7 @@ class ModelTabWidget(QWidget):
         self.lbl_tex = QLabel("-")
         self.lbl_blender = QLabel("-")
         self.lbl_blender.setWordWrap(True)
+        self.lbl_offset = QLabel("0.00, 0.00, 0.00 m")
         self.lbl_thumb = QLabel()
         self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_thumb.setMaximumHeight(110)
@@ -230,6 +244,7 @@ class ModelTabWidget(QWidget):
         info_form.addRow("크기:", self.lbl_size)
         info_form.addRow("텍스처/.mtl:", self.lbl_tex)
         info_form.addRow("Blender:", self.lbl_blender)
+        info_form.addRow("이동 오프셋:", self.lbl_offset)
         right_layout.addWidget(info_group)
         right_layout.addWidget(self.lbl_thumb)
 
@@ -245,11 +260,14 @@ class ModelTabWidget(QWidget):
         self.chk_dedup.setChecked(True)
         self.chk_skip_glass = QCheckBox("유리 노멀 수정 제외 (skip_glass_normal_fix=True)")
         self.chk_skip_glass.setChecked(True)
+        self.chk_apply_offset = QCheckBox("뷰어 이동 오프셋 적용 (offset_xyz)")
+        self.chk_apply_offset.setChecked(False)
         opt_layout.addWidget(self.lbl_collection)
         opt_layout.addWidget(self.chk_cursor)
         opt_layout.addWidget(self.chk_scale)
         opt_layout.addWidget(self.chk_dedup)
         opt_layout.addWidget(self.chk_skip_glass)
+        opt_layout.addWidget(self.chk_apply_offset)
         right_layout.addWidget(opt_group)
 
         self.log_box = QTextEdit()
@@ -290,6 +308,7 @@ class ModelTabWidget(QWidget):
         self.chk_cursor.setChecked(bool(self._settings.value("place_at_cursor", True, type=bool)))
         self.chk_dedup.setChecked(bool(self._settings.value("deduplicate_materials", True, type=bool)))
         self.chk_skip_glass.setChecked(bool(self._settings.value("skip_glass_normal_fix", True, type=bool)))
+        self._wheel_drag_mode = str(self._settings.value("wheel_drag_mode", "object") or "object")
         if last_path and Path(last_path).exists():
             self.scan_current_path()
 
@@ -444,11 +463,22 @@ class ModelTabWidget(QWidget):
         if self._selected is not None:
             self.lbl_tex.setText(f"{self.lbl_tex.text()} | cm→m 정규화 권장")
 
+    def _on_object_offset_changed(self, offset: List[float]) -> None:
+        if len(offset) == 3:
+            self._object_offset = [float(offset[0]), float(offset[1]), float(offset[2])]
+            self.lbl_offset.setText(
+                f"{self._object_offset[0]:.2f}, {self._object_offset[1]:.2f}, {self._object_offset[2]:.2f} m"
+            )
+
     def _on_web_load_finished(self, ok: bool) -> None:
         self._web_ready = ok
-        if ok and self._pending_preview_js and self.web_view is not None:
-            self.web_view.page().runJavaScript(self._pending_preview_js)
-            self._pending_preview_js = None
+        if ok and self.web_view is not None:
+            self.web_view.page().runJavaScript(
+                f"window.setWheelModeFromQt && window.setWheelModeFromQt({json.dumps(self._wheel_drag_mode)});"
+            )
+            if self._pending_preview_js:
+                self.web_view.page().runJavaScript(self._pending_preview_js)
+                self._pending_preview_js = None
 
     def _build_preview_payload(
         self,
@@ -619,7 +649,7 @@ class ModelTabWidget(QWidget):
     def current_import_payload(self) -> Optional[Dict[str, object]]:
         if self._selected is None:
             return None
-        return {
+        payload: Dict[str, object] = {
             "file_path": self._selected.file_path,
             "ext": self._selected.ext,
             "collection_name": "Imported_Assets",
@@ -628,6 +658,9 @@ class ModelTabWidget(QWidget):
             "deduplicate_materials": self.chk_dedup.isChecked(),
             "skip_glass_normal_fix": self.chk_skip_glass.isChecked(),
         }
+        if self.chk_apply_offset.isChecked():
+            payload["offset_xyz"] = list(self._object_offset)
+        return payload
 
     def set_fallback_script(self, script: str) -> None:
         self._last_script = script
