@@ -649,6 +649,7 @@ function emitModelProgress(requestId, fileName, phase, percent, message, indeter
     "[MODEL_PROGRESS]" +
       JSON.stringify({
         type: "model_load_progress",
+        requestId: requestId,
         request_id: requestId,
         fileName,
         phase,
@@ -1404,6 +1405,13 @@ window.setModelStatusFromQt = (title, meta) => {
   if (state.activeTab !== "model") switchTab("model");
   el.vpMatTitle.textContent = title || "선택된 모델 없음";
   el.vpMatMeta.textContent = meta || "드래그: 회전 · 휠: 줌 · 우클릭: 이동";
+};
+
+window.cancelModelLoadFromQt = (reqId) => {
+  if (reqId === undefined || reqId === activeModelRequestId) {
+    activeModelRequestId += 1;
+    el.vpLoading.classList.add("hidden");
+  }
 };
 
 const urlParams = new URLSearchParams(window.location.search);

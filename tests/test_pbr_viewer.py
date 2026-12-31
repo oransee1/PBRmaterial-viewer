@@ -407,6 +407,41 @@ class TestPyQtModelTab(unittest.TestCase):
             self.assertTrue(tab.progress_bar.isHidden())
         _ = app
 
+    def test_progress_dialog_lifecycle_and_cancel(self) -> None:
+        import os
+        import sys
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        from src.model_load_progress_dialog import ModelLoadProgressDialog
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        dlg = ModelLoadProgressDialog()
+        cancelled_ids = []
+        dlg.cancel_requested.connect(cancelled_ids.append)
+
+        dlg.start_request(10, "modern_living_room_interior_scene.fbx", ".fbx", 68529 * 1024)
+        self.assertEqual(dlg.progress_bar.value(), 0)
+
+        # Mismatched request_id must be ignored
+        dlg.update_progress(9, 88, "stale")
+        self.assertEqual(dlg.progress_bar.value(), 0)
+
+        # Matching request_id updates progress
+        dlg.update_progress(10, 75, "솔리드 변환 중")
+        self.assertEqual(dlg.progress_bar.value(), 75)
+
+        # Cancel emits request_id
+        dlg._on_cancel_clicked()
+        self.assertEqual(cancelled_ids, [10])
+
+        # Error state exposes copy script and close buttons
+        dlg.start_request(11, "broken.fbx", ".fbx", 1024)
+        dlg.mark_error(11, "FBX parse error")
+        self.assertTrue(dlg.btn_cancel.isHidden())
+        self.assertFalse(dlg.btn_copy_script.isHidden())
+        self.assertFalse(dlg.btn_close.isHidden())
+        _ = app
+
 
 if __name__ == "__main__":
     unittest.main()

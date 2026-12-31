@@ -51,6 +51,7 @@ from pbr_viewer.blender_bridge import (
     resolve_blender_executable,
 )
 from pbr_viewer.scanner import ModelAsset, scan_model_tree
+from src.model_load_progress_dialog import ModelLoadProgressDialog
 
 MODEL_FILE_FILTER = "3D Models (*.glb *.gltf *.fbx *.obj *.usd *.blend)"
 CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
@@ -124,6 +125,9 @@ class ModelTabWidget(QWidget):
         self._convert_worker: Optional[BlendConvertWorker] = None
         self._active_workers: set[BlendConvertWorker] = set()
         self._current_request_id: int = 0
+        self.progress_dialog = ModelLoadProgressDialog(self)
+        self.progress_dialog.cancel_requested.connect(self._on_progress_cancel)
+        self.progress_dialog.copy_script_requested.connect(self._on_copy_script_clicked)
 
         self._init_ui()
         self._load_settings()
@@ -482,10 +486,11 @@ class ModelTabWidget(QWidget):
         return data
 
     def handle_model_progress(self, data: Dict[str, object]) -> None:
-        """Update QProgressBar from viewer progress events if request_id matches."""
-        req_id = data.get("request_id")
+        """Update inline QProgressBar and popup dialog if request_id matches."""
+        req_id = data.get("requestId") if data.get("requestId") is not None else data.get("request_id")
         if req_id is not None and int(req_id) != self._current_request_id:
             return
+        active_req = int(req_id) if req_id is not None else self._current_request_id
 
         phase = str(data.get("phase", ""))
         msg = str(data.get("message", ""))
@@ -496,6 +501,7 @@ class ModelTabWidget(QWidget):
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
             self.progress_bar.hide()
+            self.progress_dialog.mark_error(active_req, msg or "파싱 실패")
             if msg:
                 self.append_log(f"[WARN] 로드 실패: {msg}")
             return
@@ -510,7 +516,23 @@ class ModelTabWidget(QWidget):
             self.progress_bar.setFormat(f"%p% — {msg}" if msg else "%p%")
 
         if phase == "done" or percent >= 100:
+            self.progress_dialog.mark_completed(active_req, msg)
             QTimer.singleShot(1200, self.progress_bar.hide)
+        else:
+            self.progress_dialog.update_progress(active_req, percent, msg, indeterminate=indeterminate)
+
+    def _on_progress_cancel(self, req_id: int) -> None:
+        if req_id == self._current_request_id:
+            self._current_request_id += 1
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.progress_bar.hide()
+            self._run_web_js(f"window.cancelModelLoadFromQt && window.cancelModelLoadFromQt({req_id});")
+            self.append_log("[INFO] 모델 로딩이 사용자에 의해 취소되었습니다.")
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self.progress_dialog.close()
+        super().closeEvent(event)
 
     def _run_web_js(self, js: str) -> None:
         if self.web_view is None:
@@ -527,11 +549,18 @@ class ModelTabWidget(QWidget):
                 self.progress_bar.setRange(0, 100)
                 self.progress_bar.setValue(0)
                 self.progress_bar.hide()
+                self.progress_dialog.close()
             else:
                 self.progress_bar.setRange(0, 100)
                 self.progress_bar.setValue(0)
                 self.progress_bar.setFormat(f"%p% — {asset.filename} 준비 중...")
                 self.progress_bar.show()
+                if asset.preview_mode != "blender_only":
+                    self.progress_dialog.start_request(
+                        self._current_request_id, asset.filename, asset.ext, asset.size_bytes
+                    )
+                    self.progress_dialog.show()
+                    self.progress_dialog.raise_()
 
         req_id = self._current_request_id
 
