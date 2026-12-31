@@ -35,6 +35,21 @@ python run_viewer.py
    - `bpy 노드 스크립트 보기 / 복사`: 블렌더 Scripting 탭에 바로 붙여넣기 가능한 코드 생성
    - `Translucent_Glass_Blue` 보호 및 폴더명 접두사(`{prefix}_PBR_Mat`) 자동 적용
 
+## 업데이트 내역
+
+### 2026-12-31
+- **PyQt6 데스크톱 앱 전환 및 안정화**
+  - `run_viewer.py` 실행 시 기본 브라우저 대신 PyQt6 네이티브 `MainWindow`(`Material` / `Model` 탭)로 실행
+  - `ModelTabWidget` 상단 초기화(`종료`) 버튼 추가 및 `QWebEngineView` 다크 배경, `AA_ShareOpenGLContexts`, 렌더러 자동 복구 적용
+- **3D 모델 뷰어 및 Blender 오브젝트 임포트 연동**
+  - `.glb`, `.gltf`, `.fbx`, `.obj`, `.blend` 로컬 3D 모델 실시간 프리뷰 및 BlenderMCP 오브젝트 추가(`offset_xyz` 포함) 지원
+  - `BLENDER_PATH` 자동 감지·수동 선택 및 `.blend` / `.fbx`(`assimp-py`·`trimesh`) → `.glb` 비동기 캐시 변환 추가
+  - 대용량 FBX(>150MB) 메모리 가드, 동적 near/far 클리핑(Z-fighting 완화), 솔리드 기본 렌더링 및 비파괴 와이어프레임 오버레이 적용
+  - 중클릭(휠 버튼) 드래그 오브젝트 이동, 휠 모드 전환, 원점 리셋 기능 추가
+- **로딩 UI 및 파이프라인 개선**
+  - 모델 로딩 진행률 팝업(`ModelLoadProgressDialog`: 실시간 `QProgressBar`, 경과 시간, `request_id` 취소 가드) 추가
+  - HTTP `no-store` 캐시 헤더 적용 및 lookdev/bake/glb 파이프라인 추가
+
 ## 테스트 실행
 
 ```powershell
