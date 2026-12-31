@@ -540,11 +540,16 @@ def resolve_blender_executable(
     roots = search_roots if search_roots is not None else [
         Path(r"C:\Program Files\Blender Foundation"),
         Path(r"C:\Program Files (x86)\Blender Foundation"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Blender Foundation",
     ]
     candidates: List[Path] = []
     for base_dir in roots:
         if base_dir.is_dir():
             candidates.extend(base_dir.glob("Blender*/blender.exe"))
+    if search_roots is None:
+        steam_exe = Path(r"C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe")
+        if steam_exe.is_file():
+            candidates.append(steam_exe)
     if candidates:
         candidates.sort(key=_parse_blender_version_key, reverse=True)
         return str(candidates[0].resolve())

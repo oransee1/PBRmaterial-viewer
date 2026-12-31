@@ -1122,6 +1122,17 @@ el.resetCamBtn.addEventListener("click", () => {
   if (state.activeTab === "material") {
     camera.position.set(2.3, 1.45, 2.5);
     controls.target.set(0, 0.1, 0);
+  } else if (modelGroup.children.length > 0) {
+    const box = new THREE.Box3().setFromObject(modelGroup);
+    if (!box.isEmpty()) {
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+      const dist = Math.max(size.x, size.y, size.z, 0.5) * 1.9;
+      camera.position.set(center.x + dist * 0.75, center.y + dist * 0.55, center.z + dist * 0.75);
+      controls.target.copy(center);
+    }
   } else {
     camera.position.set(3.2, 2.0, 3.2);
     controls.target.set(0, 0.5, 0);
@@ -1256,6 +1267,12 @@ window.clearModelFromQt = () => {
   clearModelGroup();
   el.vpMatTitle.textContent = "선택된 모델 없음";
   el.vpMatMeta.textContent = "드래그: 회전 · 휠: 줌 · 우클릭: 이동";
+};
+
+window.setModelStatusFromQt = (title, meta) => {
+  if (state.activeTab !== "model") switchTab("model");
+  el.vpMatTitle.textContent = title || "선택된 모델 없음";
+  el.vpMatMeta.textContent = meta || "드래그: 회전 · 휠: 줌 · 우클릭: 이동";
 };
 
 const urlParams = new URLSearchParams(window.location.search);

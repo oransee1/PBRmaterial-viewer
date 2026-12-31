@@ -328,6 +328,29 @@ class TestPyQtModelTab(unittest.TestCase):
         self.assertIn("export_apply=True", script)
         compile(script, "<export_preview_glb>", "exec")
 
+    def test_blend_selected_enables_add_button_without_blender_exe(self) -> None:
+        import os
+        import sys
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        import src.model_tab_widget as mtw
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        with patch.object(mtw, "HAS_WEBENGINE", False), patch.object(mtw, "resolve_blender_executable", return_value=None):
+            tab = mtw.ModelTabWidget()
+            self.assertFalse(tab.add_object_btn.isEnabled())
+            with tempfile.TemporaryDirectory() as tmp:
+                blend_file = Path(tmp) / "modern_living_room_interior_scene.blend"
+                blend_file.write_bytes(b"BLENDER-v305")
+                tab.path_input.setText(str(tmp))
+                tab.scan_current_path()
+                self.assertEqual(tab.table.rowCount(), 1)
+                self.assertTrue(tab.add_object_btn.isEnabled())
+                self.assertEqual(tab.current_import_payload()["ext"], ".blend")
+                if tab._convert_worker is not None:
+                    tab._convert_worker.wait(3000)
+        _ = app
+
 
 if __name__ == "__main__":
     unittest.main()

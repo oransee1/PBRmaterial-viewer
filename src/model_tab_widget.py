@@ -92,6 +92,7 @@ class ModelTabWidget(QWidget):
         self._blender_exe: Optional[str] = None
         self._blender_version: str = ""
         self._convert_worker: Optional[BlendConvertWorker] = None
+        self._active_workers: set[BlendConvertWorker] = set()
 
         self._init_ui()
         self._load_settings()
@@ -335,6 +336,10 @@ class ModelTabWidget(QWidget):
 
         if not self._filtered:
             self._set_selected(None)
+        else:
+            self.table.selectRow(0)
+            if self._selected is None:
+                self._set_selected(self._filtered[0])
 
     def _on_row_selected(self) -> None:
         rows = self.table.selectionModel().selectedRows()
@@ -417,20 +422,32 @@ class ModelTabWidget(QWidget):
         data["mtl_url"] = mtl_url
         return data
 
+    def _run_web_js(self, js: str) -> None:
+        if self.web_view is None:
+            return
+        if self._web_ready:
+            self.web_view.page().runJavaScript(js)
+        else:
+            self._pending_preview_js = js
+
     def _sync_web_preview(self, asset: Optional[ModelAsset], override_glb_path: Optional[str] = None) -> None:
         if asset is not None and asset.ext == ".blend" and override_glb_path is None:
             self.append_log(f"미리보기 변환 중... ({asset.filename})")
-            self._convert_worker = BlendConvertWorker(
+            self._run_web_js(
+                f"window.setModelStatusFromQt && window.setModelStatusFromQt({json.dumps(asset.filename)}, {json.dumps('.blend → .glb 미리보기 변환 중...')});"
+            )
+            worker = BlendConvertWorker(
                 Path(asset.file_path),
                 CACHE_DIR,
                 custom_blender_path=self._blender_exe,
             )
-            self._convert_worker.finished_result.connect(self._on_blend_converted)
-            self._convert_worker.start()
+            self._convert_worker = worker
+            self._active_workers.add(worker)
+            worker.finished_result.connect(self._on_blend_converted)
+            worker.finished.connect(lambda w=worker: self._active_workers.discard(w))
+            worker.start()
             return
 
-        if self.web_view is None:
-            return
         if asset is None:
             js = "window.clearModelFromQt && window.clearModelFromQt();"
         else:
@@ -439,10 +456,7 @@ class ModelTabWidget(QWidget):
                 ensure_ascii=False,
             )
             js = f"window.previewModelFromQt && window.previewModelFromQt({payload_json});"
-        if self._web_ready:
-            self.web_view.page().runJavaScript(js)
-        else:
-            self._pending_preview_js = js
+        self._run_web_js(js)
 
     def _on_blend_converted(self, blend_path_str: str, res: Dict[str, object]) -> None:
         if self._selected is None or self._selected.file_path != blend_path_str:
@@ -453,6 +467,9 @@ class ModelTabWidget(QWidget):
             stderr_tail = str(res.get("stderr_tail", "")).strip()
             if stderr_tail:
                 self.append_log(f"[STDERR]\n{stderr_tail}")
+            self._run_web_js(
+                f"window.setModelStatusFromQt && window.setModelStatusFromQt({json.dumps(self._selected.filename)}, {json.dumps(err)});"
+            )
             return
         glb_path = str(res["glb_path"])
         tag = "캐시 히트" if res.get("cached") else "변환 완료"
