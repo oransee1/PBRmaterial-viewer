@@ -1,0 +1,317 @@
+"""Native PyQt6 [모델] tab widget for local 3D model scanning, preview, and Blender import."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from PyQt6.QtCore import QSettings, Qt, QUrl, pyqtSignal
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+try:
+    from PyQt6.QtWebEngineCore import QWebEngineProfile
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+
+    HAS_WEBENGINE = True
+except ImportError:
+    QWebEngineProfile = None
+    QWebEngineView = None
+    HAS_WEBENGINE = False
+
+from pbr_viewer.blender_bridge import build_blender_object_import_script
+from pbr_viewer.scanner import ModelAsset, scan_model_tree
+
+MODEL_FILE_FILTER = "3D Models (*.glb *.gltf *.fbx *.obj *.usd *.blend)"
+
+
+class ModelTabWidget(QWidget):
+    """PyQt6 [모델] tab widget managing local 3D model scan, preview, and import options."""
+
+    object_import_requested = pyqtSignal(dict)
+
+    def __init__(self, viewer_url: str = "http://127.0.0.1:8765", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._viewer_url = viewer_url
+        self._settings = QSettings("BlenderMCP", "MaterialViewerModelTab")
+        self._models: List[ModelAsset] = []
+        self._filtered: List[ModelAsset] = []
+        self._selected: Optional[ModelAsset] = None
+        self._last_script: str = ""
+
+        self._init_ui()
+        self._load_settings()
+
+    def _init_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(8)
+
+        # Top toolbar
+        top_bar = QHBoxLayout()
+        self.path_input = QLineEdit()
+        self.path_input.setPlaceholderText("3D 모델 폴더 또는 파일 경로 (.glb, .gltf, .fbx, .obj, .usd, .blend)...")
+
+        self.pick_folder_btn = QPushButton("폴더 선택")
+        self.pick_file_btn = QPushButton("파일 선택")
+        self.ext_combo = QComboBox()
+        self.ext_combo.addItems(["전체", ".glb", ".gltf", ".fbx", ".obj", ".usd", ".blend"])
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("모델 검색...")
+        self.refresh_btn = QPushButton("새로고침")
+
+        top_bar.addWidget(self.path_input, 3)
+        top_bar.addWidget(self.pick_folder_btn)
+        top_bar.addWidget(self.pick_file_btn)
+        top_bar.addWidget(self.ext_combo)
+        top_bar.addWidget(self.search_input, 1)
+        top_bar.addWidget(self.refresh_btn)
+        root.addLayout(top_bar)
+
+        # 3-pane splitter
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # Left: model table
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["파일명", "확장자", "크기", "동반 자산"])
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        splitter.addWidget(self.table)
+
+        # Center: WebEngine preview (NoCache) or lightweight metadata fallback
+        center_box = QWidget()
+        center_layout = QVBoxLayout(center_box)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        if HAS_WEBENGINE:
+            self.web_view = QWebEngineView()
+            profile = self.web_view.page().profile()
+            profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
+            self.web_view.setUrl(QUrl(self._viewer_url))
+            center_layout.addWidget(self.web_view)
+        else:
+            self.web_view = None
+            self.preview_fallback_label = QLabel(
+                "경량 미리보기 모드 (PyQt6-WebEngine 미설치)\n좌측 목록에서 모델을 선택하면 메타데이터와 Blender 반입을 사용할 수 있습니다."
+            )
+            self.preview_fallback_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.preview_fallback_label.setWordWrap(True)
+            center_layout.addWidget(self.preview_fallback_label)
+        splitter.addWidget(center_box)
+
+        # Right: inspector + bottom action buttons
+        right_box = QWidget()
+        right_layout = QVBoxLayout(right_box)
+        right_layout.setContentsMargins(4, 0, 0, 0)
+
+        info_group = QGroupBox("파일 정보")
+        info_form = QFormLayout(info_group)
+        self.lbl_format = QLabel("-")
+        self.lbl_path = QLabel("-")
+        self.lbl_path.setWordWrap(True)
+        self.lbl_size = QLabel("-")
+        self.lbl_tex = QLabel("-")
+        info_form.addRow("포맷:", self.lbl_format)
+        info_form.addRow("경로:", self.lbl_path)
+        info_form.addRow("크기:", self.lbl_size)
+        info_form.addRow("텍스처/.mtl:", self.lbl_tex)
+        right_layout.addWidget(info_group)
+
+        opt_group = QGroupBox("Blender 반입 옵션")
+        opt_layout = QVBoxLayout(opt_group)
+        self.lbl_collection = QLabel("대상 컬렉션: Imported_Assets (고정)")
+        self.chk_cursor = QCheckBox("3D 커서 위치에 배치 (place_at_cursor=True)")
+        self.chk_cursor.setChecked(True)
+        self.chk_scale = QCheckBox("1:1m 스케일 정규화 (m_normalized_1to1)")
+        self.chk_scale.setChecked(True)
+        self.chk_scale.setEnabled(False)
+        self.chk_dedup = QCheckBox("중복 재질 정리 (deduplicate_materials=True)")
+        self.chk_dedup.setChecked(True)
+        self.chk_skip_glass = QCheckBox("유리 노멀 수정 제외 (skip_glass_normal_fix=True)")
+        self.chk_skip_glass.setChecked(True)
+        opt_layout.addWidget(self.lbl_collection)
+        opt_layout.addWidget(self.chk_cursor)
+        opt_layout.addWidget(self.chk_scale)
+        opt_layout.addWidget(self.chk_dedup)
+        opt_layout.addWidget(self.chk_skip_glass)
+        right_layout.addWidget(opt_group)
+
+        self.log_box = QTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumHeight(140)
+        right_layout.addWidget(self.log_box)
+
+        self.add_object_btn = QPushButton("오브젝트 추가")
+        self.add_object_btn.setEnabled(False)
+        self.copy_script_btn = QPushButton("bpy 스크립트 클립보드 복사")
+        self.copy_script_btn.setEnabled(False)
+        right_layout.addWidget(self.add_object_btn)
+        right_layout.addWidget(self.copy_script_btn)
+
+        splitter.addWidget(right_box)
+        splitter.setSizes([320, 480, 340])
+        root.addWidget(splitter, 1)
+
+        # Signals
+        self.pick_folder_btn.clicked.connect(self._on_pick_folder)
+        self.pick_file_btn.clicked.connect(self._on_pick_file)
+        self.refresh_btn.clicked.connect(self.scan_current_path)
+        self.ext_combo.currentTextChanged.connect(self._apply_filter)
+        self.search_input.textChanged.connect(self._apply_filter)
+        self.table.itemSelectionChanged.connect(self._on_row_selected)
+        self.add_object_btn.clicked.connect(self._on_add_object_clicked)
+        self.copy_script_btn.clicked.connect(self._on_copy_script_clicked)
+
+    def _load_settings(self) -> None:
+        last_path = str(self._settings.value("last_path", ""))
+        if last_path:
+            self.path_input.setText(last_path)
+        self.chk_cursor.setChecked(bool(self._settings.value("place_at_cursor", True, type=bool)))
+        self.chk_dedup.setChecked(bool(self._settings.value("deduplicate_materials", True, type=bool)))
+        self.chk_skip_glass.setChecked(bool(self._settings.value("skip_glass_normal_fix", True, type=bool)))
+        if last_path and Path(last_path).exists():
+            self.scan_current_path()
+
+    def _save_settings(self) -> None:
+        self._settings.setValue("last_path", self.path_input.text().strip())
+        self._settings.setValue("place_at_cursor", self.chk_cursor.isChecked())
+        self._settings.setValue("deduplicate_materials", self.chk_dedup.isChecked())
+        self._settings.setValue("skip_glass_normal_fix", self.chk_skip_glass.isChecked())
+
+    def append_log(self, text: str) -> None:
+        self.log_box.append(text)
+
+    def _on_pick_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "3D 모델 폴더 선택", self.path_input.text().strip())
+        if folder:
+            self.path_input.setText(folder)
+            self.scan_current_path()
+
+    def _on_pick_file(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(self, "3D 모델 파일 선택", self.path_input.text().strip(), MODEL_FILE_FILTER)
+        if file_path:
+            self.path_input.setText(file_path)
+            self.scan_current_path()
+
+    def scan_current_path(self) -> None:
+        raw = self.path_input.text().strip()
+        if not raw:
+            return
+        target = Path(raw)
+        if not target.exists():
+            self.append_log(f"[WARN] 경로를 찾을 수 없습니다: {target}")
+            return
+        self._save_settings()
+        self._models = scan_model_tree(target, ext_filter="all")
+        self._apply_filter()
+        self.append_log(f"스캔 완료: {len(self._models)}개 모델 발견")
+
+    def _apply_filter(self) -> None:
+        ext_sel = self.ext_combo.currentText()
+        query = self.search_input.text().strip().lower()
+        self._filtered = []
+        for m in self._models:
+            if query and query not in m.filename.lower():
+                continue
+            if ext_sel != "전체":
+                if ext_sel == ".usd" and not m.ext.startswith(".usd"):
+                    continue
+                elif ext_sel != ".usd" and m.ext != ext_sel:
+                    continue
+            self._filtered.append(m)
+
+        self.table.setRowCount(len(self._filtered))
+        for row, m in enumerate(self._filtered):
+            badges: List[str] = []
+            if m.has_mtl:
+                badges.append("MTL")
+            if m.has_textures:
+                badges.append(f"TEX({m.texture_count})")
+            elif m.ext != ".glb":
+                badges.append("NO TEX")
+            self.table.setItem(row, 0, QTableWidgetItem(m.filename))
+            self.table.setItem(row, 1, QTableWidgetItem(m.ext))
+            self.table.setItem(row, 2, QTableWidgetItem(f"{m.size_bytes / 1024:.1f} KB"))
+            self.table.setItem(row, 3, QTableWidgetItem(" ".join(badges) or "-"))
+
+        if not self._filtered:
+            self._set_selected(None)
+
+    def _on_row_selected(self) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            self._set_selected(None)
+            return
+        idx = rows[0].row()
+        if 0 <= idx < len(self._filtered):
+            self._set_selected(self._filtered[idx])
+
+    def _set_selected(self, asset: Optional[ModelAsset]) -> None:
+        self._selected = asset
+        has_sel = asset is not None
+        self.add_object_btn.setEnabled(has_sel)
+        self.copy_script_btn.setEnabled(has_sel)
+
+        if asset is None:
+            self.lbl_format.setText("-")
+            self.lbl_path.setText("-")
+            self.lbl_size.setText("-")
+            self.lbl_tex.setText("-")
+            return
+
+        self.lbl_format.setText(f"{asset.ext} ({asset.format_group})")
+        self.lbl_path.setText(asset.file_path)
+        self.lbl_size.setText(f"{asset.size_bytes / 1024:.1f} KB")
+        tex_desc = f"MTL={'예' if asset.has_mtl else '아니오'}, 텍스처={asset.texture_count}개"
+        self.lbl_tex.setText(tex_desc)
+
+    def current_import_payload(self) -> Optional[Dict[str, object]]:
+        if self._selected is None:
+            return None
+        return {
+            "file_path": self._selected.file_path,
+            "ext": self._selected.ext,
+            "collection_name": "Imported_Assets",
+            "place_at_cursor": self.chk_cursor.isChecked(),
+            "scale_mode": "m_normalized_1to1",
+            "deduplicate_materials": self.chk_dedup.isChecked(),
+            "skip_glass_normal_fix": self.chk_skip_glass.isChecked(),
+        }
+
+    def set_fallback_script(self, script: str) -> None:
+        self._last_script = script
+
+    def _on_add_object_clicked(self) -> None:
+        payload = self.current_import_payload()
+        if payload is None:
+            return
+        self._save_settings()
+        self.object_import_requested.emit(payload)
+
+    def _on_copy_script_clicked(self) -> None:
+        payload = self.current_import_payload()
+        if payload is None:
+            return
+        script = self._last_script or build_blender_object_import_script(**payload)  # type: ignore[arg-type]
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(script)
+            self.append_log("bpy 임포트 스크립트를 클립보드에 복사했습니다.")
