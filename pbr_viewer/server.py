@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import mimetypes
+import os
 import threading
 import urllib.parse
 from http import HTTPStatus
@@ -19,7 +20,10 @@ from .blender_bridge import (
     build_blender_object_import_script,
     build_blender_pbr_script,
     convert_blend_to_glb_cached,
+    extract_blend_preview_png,
+    get_blender_version,
     import_object_to_blender,
+    resolve_blender_executable,
     send_to_blender_mcp,
 )
 from .sample_materials import ensure_sample_materials
@@ -142,6 +146,10 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
             self._handle_get_blend_glb(parsed.query)
             return
 
+        if parsed.path == "/api/model/blend-thumb":
+            self._handle_get_blend_thumb(parsed.query)
+            return
+
         if parsed.path == "/":
             self.path = "/index.html"
         super().do_GET()
@@ -200,6 +208,10 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/blender/import-object":
             self._handle_blender_import_object(body)
+            return
+
+        if parsed.path == "/api/blender/set-path":
+            self._handle_blender_set_path(body)
             return
 
         self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
@@ -413,11 +425,12 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
     def _handle_get_blend_glb(self, query: str) -> None:
         params = urllib.parse.parse_qs(query)
         raw_path = params.get("path", [""])[0]
+        custom_blender = params.get("blender_path", [""])[0] or getattr(self.server, "custom_blender_path", "")
         if not raw_path:
             self._send_json({"ok": False, "error": "Missing path"}, HTTPStatus.BAD_REQUEST)
             return
 
-        res = convert_blend_to_glb_cached(Path(raw_path), CACHE_DIR)
+        res = convert_blend_to_glb_cached(Path(raw_path), CACHE_DIR, custom_blender_path=custom_blender or None)
         if not res.get("ok"):
             self._send_json(res, HTTPStatus.UNPROCESSABLE_ENTITY)
             return
@@ -430,6 +443,33 @@ class PBRViewerHandler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "public, max-age=3600")
         self.end_headers()
         self.wfile.write(data)
+
+    def _handle_get_blend_thumb(self, query: str) -> None:
+        params = urllib.parse.parse_qs(query)
+        raw_path = params.get("path", [""])[0]
+        if not raw_path:
+            self._send_json({"ok": False, "error": "Missing path"}, HTTPStatus.BAD_REQUEST)
+            return
+        png_bytes = extract_blend_preview_png(Path(raw_path))
+        if not png_bytes:
+            self._send_json({"ok": False, "error": "No embedded preview"}, HTTPStatus.NOT_FOUND)
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(png_bytes)))
+        self.end_headers()
+        self.wfile.write(png_bytes)
+
+    def _handle_blender_set_path(self, body: Dict[str, Any]) -> None:
+        raw_exe = str(body.get("blender_path", "")).strip()
+        resolved = resolve_blender_executable(custom_path=raw_exe or None)
+        if not resolved:
+            self._send_json({"ok": False, "error": "유효한 blender.exe 경로가 아닙니다."}, HTTPStatus.BAD_REQUEST)
+            return
+        self.server.custom_blender_path = resolved  # type: ignore[attr-defined]
+        os.environ["BLENDER_PATH"] = resolved
+        version = get_blender_version(resolved)
+        self._send_json({"ok": True, "blender_path": resolved, "version": version})
 
     def _handle_blender_object_script(self, body: Dict[str, Any]) -> None:
         file_path = str(body.get("file_path", "")).strip()

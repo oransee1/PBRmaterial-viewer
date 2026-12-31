@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import urllib.parse
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PyQt6.QtCore import QSettings, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QSettings, Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -39,10 +41,37 @@ except ImportError:
     QWebEngineView = None
     HAS_WEBENGINE = False
 
-from pbr_viewer.blender_bridge import build_blender_object_import_script
+from pbr_viewer.blender_bridge import (
+    build_blender_object_import_script,
+    convert_blend_to_glb_cached,
+    extract_blend_preview_png,
+    get_blender_version,
+    resolve_blender_executable,
+)
 from pbr_viewer.scanner import ModelAsset, scan_model_tree
 
 MODEL_FILE_FILTER = "3D Models (*.glb *.gltf *.fbx *.obj *.usd *.blend)"
+CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
+
+
+class BlendConvertWorker(QThread):
+    """Background worker to convert .blend -> .glb without blocking the PyQt6 UI."""
+
+    finished_result = pyqtSignal(str, dict)
+
+    def __init__(self, blend_path: Path, cache_dir: Path, custom_blender_path: Optional[str] = None) -> None:
+        super().__init__()
+        self._blend_path = blend_path
+        self._cache_dir = cache_dir
+        self._custom_blender_path = custom_blender_path
+
+    def run(self) -> None:
+        res = convert_blend_to_glb_cached(
+            self._blend_path,
+            self._cache_dir,
+            custom_blender_path=self._custom_blender_path,
+        )
+        self.finished_result.emit(str(self._blend_path), res)
 
 
 class ModelTabWidget(QWidget):
@@ -60,6 +89,9 @@ class ModelTabWidget(QWidget):
         self._last_script: str = ""
         self._web_ready: bool = False
         self._pending_preview_js: Optional[str] = None
+        self._blender_exe: Optional[str] = None
+        self._blender_version: str = ""
+        self._convert_worker: Optional[BlendConvertWorker] = None
 
         self._init_ui()
         self._load_settings()
@@ -76,6 +108,7 @@ class ModelTabWidget(QWidget):
 
         self.pick_folder_btn = QPushButton("폴더 선택")
         self.pick_file_btn = QPushButton("파일 선택")
+        self.pick_blender_btn = QPushButton("blender.exe 지정")
         self.ext_combo = QComboBox()
         self.ext_combo.addItems(["전체", ".glb", ".gltf", ".fbx", ".obj", ".usd", ".blend"])
         self.search_input = QLineEdit()
@@ -85,6 +118,7 @@ class ModelTabWidget(QWidget):
         top_bar.addWidget(self.path_input, 3)
         top_bar.addWidget(self.pick_folder_btn)
         top_bar.addWidget(self.pick_file_btn)
+        top_bar.addWidget(self.pick_blender_btn)
         top_bar.addWidget(self.ext_combo)
         top_bar.addWidget(self.search_input, 1)
         top_bar.addWidget(self.refresh_btn)
@@ -135,11 +169,19 @@ class ModelTabWidget(QWidget):
         self.lbl_path.setWordWrap(True)
         self.lbl_size = QLabel("-")
         self.lbl_tex = QLabel("-")
+        self.lbl_blender = QLabel("-")
+        self.lbl_blender.setWordWrap(True)
+        self.lbl_thumb = QLabel()
+        self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_thumb.setMaximumHeight(110)
+        self.lbl_thumb.hide()
         info_form.addRow("포맷:", self.lbl_format)
         info_form.addRow("경로:", self.lbl_path)
         info_form.addRow("크기:", self.lbl_size)
         info_form.addRow("텍스처/.mtl:", self.lbl_tex)
+        info_form.addRow("Blender:", self.lbl_blender)
         right_layout.addWidget(info_group)
+        right_layout.addWidget(self.lbl_thumb)
 
         opt_group = QGroupBox("Blender 반입 옵션")
         opt_layout = QVBoxLayout(opt_group)
@@ -179,6 +221,7 @@ class ModelTabWidget(QWidget):
         # Signals
         self.pick_folder_btn.clicked.connect(self._on_pick_folder)
         self.pick_file_btn.clicked.connect(self._on_pick_file)
+        self.pick_blender_btn.clicked.connect(self._on_pick_blender)
         self.refresh_btn.clicked.connect(self.scan_current_path)
         self.ext_combo.currentTextChanged.connect(self._apply_filter)
         self.search_input.textChanged.connect(self._apply_filter)
@@ -187,6 +230,9 @@ class ModelTabWidget(QWidget):
         self.copy_script_btn.clicked.connect(self._on_copy_script_clicked)
 
     def _load_settings(self) -> None:
+        saved_blender = str(self._settings.value("blender_path", "")).strip()
+        self._refresh_blender_status(saved_blender or None)
+
         last_path = str(self._settings.value("last_path", ""))
         if last_path:
             self.path_input.setText(last_path)
@@ -195,6 +241,35 @@ class ModelTabWidget(QWidget):
         self.chk_skip_glass.setChecked(bool(self._settings.value("skip_glass_normal_fix", True, type=bool)))
         if last_path and Path(last_path).exists():
             self.scan_current_path()
+
+    def _refresh_blender_status(self, custom_path: Optional[str] = None) -> None:
+        resolved = resolve_blender_executable(custom_path=custom_path)
+        self._blender_exe = resolved
+        if resolved:
+            os.environ["BLENDER_PATH"] = resolved
+            self._blender_version = get_blender_version(resolved)
+            ver_text = f" ({self._blender_version})" if self._blender_version else ""
+            self.lbl_blender.setText(f"{resolved}{ver_text}")
+            self.pick_blender_btn.setText("blender.exe 변경")
+        else:
+            self._blender_version = ""
+            self.lbl_blender.setText("미탐지 — [blender.exe 지정] 필요")
+            self.pick_blender_btn.setText("blender.exe 지정")
+
+    def _on_pick_blender(self) -> None:
+        exe_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "blender.exe 선택",
+            self._blender_exe or r"C:\Program Files\Blender Foundation",
+            "Blender Executable (blender.exe);;All Files (*)",
+        )
+        if not exe_path:
+            return
+        self._settings.setValue("blender_path", exe_path)
+        self._refresh_blender_status(exe_path)
+        self.append_log(f"[OK] Blender 경로 설정됨: {self._blender_exe or exe_path}")
+        if self._selected is not None and self._selected.ext == ".blend":
+            self._sync_web_preview(self._selected)
 
     def _save_settings(self) -> None:
         self._settings.setValue("last_path", self.path_input.text().strip())
@@ -289,7 +364,23 @@ class ModelTabWidget(QWidget):
         self.lbl_size.setText(f"{asset.size_bytes / 1024:.1f} KB")
         tex_desc = f"MTL={'예' if asset.has_mtl else '아니오'}, 텍스처={asset.texture_count}개"
         self.lbl_tex.setText(tex_desc)
+        self._show_embedded_blend_thumb(asset)
         self._sync_web_preview(asset)
+
+    def _show_embedded_blend_thumb(self, asset: Optional[ModelAsset]) -> None:
+        if asset is None or asset.ext != ".blend":
+            self.lbl_thumb.clear()
+            self.lbl_thumb.hide()
+            return
+        png_bytes = extract_blend_preview_png(Path(asset.file_path))
+        if png_bytes:
+            pix = QPixmap()
+            if pix.loadFromData(png_bytes, "PNG"):
+                self.lbl_thumb.setPixmap(pix.scaledToHeight(100, Qt.TransformationMode.SmoothTransformation))
+                self.lbl_thumb.show()
+                return
+        self.lbl_thumb.clear()
+        self.lbl_thumb.hide()
 
     def _on_web_load_finished(self, ok: bool) -> None:
         self._web_ready = ok
@@ -297,7 +388,19 @@ class ModelTabWidget(QWidget):
             self.web_view.page().runJavaScript(self._pending_preview_js)
             self._pending_preview_js = None
 
-    def _build_preview_payload(self, asset: ModelAsset) -> Dict[str, object]:
+    def _build_preview_payload(self, asset: ModelAsset, override_glb_path: Optional[str] = None) -> Dict[str, object]:
+        if override_glb_path:
+            glb_file = Path(override_glb_path)
+            token = base64.urlsafe_b64encode(str(glb_file.parent).encode("utf-8")).decode("ascii").rstrip("=")
+            preview_url = f"/api/model/raw/{token}/{urllib.parse.quote(glb_file.name)}"
+            mtl_url = None
+            data = asset.to_dict()
+            data["format_group"] = "glb"
+            data["preview_mode"] = "direct"
+            data["preview_url"] = preview_url
+            data["mtl_url"] = mtl_url
+            return data
+
         token = base64.urlsafe_b64encode(asset.folder_path.encode("utf-8")).decode("ascii").rstrip("=")
         encoded_name = urllib.parse.quote(asset.filename)
         if asset.preview_mode == "direct":
@@ -314,18 +417,47 @@ class ModelTabWidget(QWidget):
         data["mtl_url"] = mtl_url
         return data
 
-    def _sync_web_preview(self, asset: Optional[ModelAsset]) -> None:
+    def _sync_web_preview(self, asset: Optional[ModelAsset], override_glb_path: Optional[str] = None) -> None:
+        if asset is not None and asset.ext == ".blend" and override_glb_path is None:
+            self.append_log(f"미리보기 변환 중... ({asset.filename})")
+            self._convert_worker = BlendConvertWorker(
+                Path(asset.file_path),
+                CACHE_DIR,
+                custom_blender_path=self._blender_exe,
+            )
+            self._convert_worker.finished_result.connect(self._on_blend_converted)
+            self._convert_worker.start()
+            return
+
         if self.web_view is None:
             return
         if asset is None:
             js = "window.clearModelFromQt && window.clearModelFromQt();"
         else:
-            payload_json = json.dumps(self._build_preview_payload(asset), ensure_ascii=False)
+            payload_json = json.dumps(
+                self._build_preview_payload(asset, override_glb_path=override_glb_path),
+                ensure_ascii=False,
+            )
             js = f"window.previewModelFromQt && window.previewModelFromQt({payload_json});"
         if self._web_ready:
             self.web_view.page().runJavaScript(js)
         else:
             self._pending_preview_js = js
+
+    def _on_blend_converted(self, blend_path_str: str, res: Dict[str, object]) -> None:
+        if self._selected is None or self._selected.file_path != blend_path_str:
+            return
+        if not res.get("ok"):
+            err = str(res.get("error", ".blend 변환 실패"))
+            self.append_log(f"[WARN] {err}")
+            stderr_tail = str(res.get("stderr_tail", "")).strip()
+            if stderr_tail:
+                self.append_log(f"[STDERR]\n{stderr_tail}")
+            return
+        glb_path = str(res["glb_path"])
+        tag = "캐시 히트" if res.get("cached") else "변환 완료"
+        self.append_log(f"[OK] .blend → .glb {tag}: {Path(glb_path).name}")
+        self._sync_web_preview(self._selected, override_glb_path=glb_path)
 
     def current_import_payload(self) -> Optional[Dict[str, object]]:
         if self._selected is None:

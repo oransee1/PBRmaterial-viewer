@@ -12,7 +12,9 @@ from unittest.mock import patch
 from pbr_viewer.blender_bridge import (
     build_blender_object_import_script,
     build_blender_pbr_script,
+    build_export_preview_glb_script,
     import_object_to_blender,
+    resolve_blender_executable,
 )
 from pbr_viewer.lookdev_bake_export import (
     build_export_glb_script,
@@ -292,6 +294,39 @@ class TestPyQtModelTab(unittest.TestCase):
                 self.assertTrue(payload["deduplicate_materials"])
                 self.assertTrue(payload["skip_glass_normal_fix"])
         _ = app
+
+    def test_resolve_blender_executable_priority(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_exe = root / "env_blender.exe"
+            custom_exe = root / "custom_blender.exe"
+            pf_old = root / "Blender 4.2" / "blender.exe"
+            pf_new = root / "Blender 5.2" / "blender.exe"
+            pf_old.parent.mkdir(parents=True)
+            pf_new.parent.mkdir(parents=True)
+            for p in (env_exe, custom_exe, pf_old, pf_new):
+                p.write_bytes(b"MZ")
+
+            with patch.dict(os.environ, {"BLENDER_PATH": str(env_exe)}):
+                self.assertEqual(resolve_blender_executable(custom_path=str(custom_exe), search_roots=[root]), str(env_exe.resolve()))
+
+            with patch.dict(os.environ, {"BLENDER_PATH": ""}):
+                self.assertEqual(resolve_blender_executable(custom_path=str(custom_exe), search_roots=[root]), str(custom_exe.resolve()))
+
+            with patch.dict(os.environ, {"BLENDER_PATH": ""}), patch("shutil.which", return_value="C:/which/blender.exe"):
+                self.assertEqual(resolve_blender_executable(custom_path=None, search_roots=[root]), "C:/which/blender.exe")
+
+            with patch.dict(os.environ, {"BLENDER_PATH": ""}), patch("shutil.which", return_value=None):
+                self.assertEqual(resolve_blender_executable(custom_path=None, search_roots=[root]), str(pf_new.resolve()))
+
+    def test_export_preview_glb_script_compiles(self) -> None:
+        script = build_export_preview_glb_script()
+        self.assertIn("bpy.ops.export_scene.gltf", script)
+        self.assertIn('export_format="GLB"', script)
+        self.assertIn("export_apply=True", script)
+        compile(script, "<export_preview_glb>", "exec")
 
 
 if __name__ == "__main__":

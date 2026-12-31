@@ -513,58 +513,182 @@ def import_object_to_blender(
     }
 
 
-def find_blender_executable() -> Optional[str]:
-    """Locate a Blender executable from BLENDER_PATH env, PATH, or standard install dirs."""
+def _parse_blender_version_key(path: Path) -> tuple:
+    """Extract numeric version tuple from folder name like 'Blender 5.2' for descending sort."""
+    nums = [int(n) for n in re.findall(r"\d+", path.parent.name)]
+    return tuple(nums) if nums else (0,)
+
+
+def resolve_blender_executable(
+    custom_path: Optional[str] = None,
+    search_roots: Optional[List[Path]] = None,
+) -> Optional[str]:
+    """Resolve blender.exe in priority: BLENDER_PATH env -> custom/QSettings -> PATH -> Program Files."""
     env_path = os.environ.get("BLENDER_PATH", "").strip()
     if env_path and Path(env_path).is_file():
-        return env_path
+        return str(Path(env_path).resolve())
+
+    if custom_path:
+        cp = Path(custom_path.strip())
+        if cp.is_file():
+            return str(cp.resolve())
 
     on_path = shutil.which("blender")
     if on_path:
         return on_path
 
-    base_dir = Path(r"C:\Program Files\Blender Foundation")
-    if base_dir.is_dir():
-        candidates = sorted(base_dir.glob("Blender*/blender.exe"), reverse=True)
-        if candidates:
-            return str(candidates[0])
+    roots = search_roots if search_roots is not None else [
+        Path(r"C:\Program Files\Blender Foundation"),
+        Path(r"C:\Program Files (x86)\Blender Foundation"),
+    ]
+    candidates: List[Path] = []
+    for base_dir in roots:
+        if base_dir.is_dir():
+            candidates.extend(base_dir.glob("Blender*/blender.exe"))
+    if candidates:
+        candidates.sort(key=_parse_blender_version_key, reverse=True)
+        return str(candidates[0].resolve())
+    return None
+
+
+def find_blender_executable() -> Optional[str]:
+    """Locate a Blender executable using resolve_blender_executable."""
+    return resolve_blender_executable()
+
+
+def get_blender_version(blender_exe: str, timeout: float = 5.0) -> str:
+    """Return the first line of `blender --version` or empty string."""
+    if not blender_exe or not Path(blender_exe).is_file():
+        return ""
+    try:
+        proc = subprocess.run(
+            [blender_exe, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def build_export_preview_glb_script() -> str:
+    """Return official Blender glTF exporter script for headless .blend -> .glb preview."""
+    return '''import sys
+from pathlib import Path
+import bpy
+
+argv = sys.argv
+out_path = argv[argv.index("--") + 1] if "--" in argv else ""
+if not out_path:
+    raise RuntimeError("Missing output .glb path after '--'")
+
+bpy.ops.object.select_all(action="DESELECT")
+for obj in bpy.data.objects:
+    if obj.type in {"MESH", "EMPTY"} and not obj.hide_viewport:
+        obj.select_set(True)
+
+Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+bpy.ops.export_scene.gltf(
+    filepath=out_path,
+    export_format="GLB",
+    use_selection=True,
+    export_apply=True,
+    export_texcoords=True,
+    export_normals=True,
+    export_materials="EXPORT",
+    export_yup=True,
+)
+'''
+
+
+def extract_blend_preview_png(blend_path: Path) -> Optional[bytes]:
+    """Extract embedded preview thumbnail from an uncompressed .blend TEST block if present."""
+    try:
+        if not blend_path.is_file():
+            return None
+        with blend_path.open("rb") as f:
+            header = f.read(12)
+            if not header.startswith(b"BLENDER"):
+                return None
+            ptr_size = 8 if header[7:8] == b"-" else 4
+            endian = "<" if header[8:9] == b"v" else ">"
+            block_hdr_size = 16 + ptr_size
+            import io
+            import struct
+            from PIL import Image
+
+            while True:
+                raw_hdr = f.read(block_hdr_size)
+                if len(raw_hdr) < block_hdr_size:
+                    break
+                code = raw_hdr[:4]
+                size = struct.unpack(f"{endian}I", raw_hdr[4:8])[0]
+                if code == b"ENDB":
+                    break
+                if code == b"TEST" and size >= 8:
+                    data = f.read(size)
+                    w, h = struct.unpack(f"{endian}II", data[:8])
+                    expected = 8 + w * h * 4
+                    if 0 < w <= 512 and 0 < h <= 512 and len(data) >= expected:
+                        img = Image.frombytes("RGBA", (w, h), data[8:expected]).transpose(Image.FLIP_TOP_BOTTOM)
+                        buf = io.BytesIO()
+                        img.save(buf, format="PNG")
+                        return buf.getvalue()
+                    return None
+                f.seek(size, 1)
+    except Exception:
+        return None
     return None
 
 
 def convert_blend_to_glb_cached(
     blend_path: Path,
     cache_dir: Path,
-    timeout: float = 60.0,
+    custom_blender_path: Optional[str] = None,
+    timeout: float = 180.0,
 ) -> Dict[str, Any]:
-    """Convert a .blend file to a cached .glb keyed by path + mtime_ns."""
+    """Convert a .blend file to a cached .glb keyed by (abs_path, size, mtime_ns)."""
     resolved = blend_path.resolve()
     if not resolved.is_file() or resolved.suffix.lower() != ".blend":
         return {"ok": False, "error": f"유효한 .blend 파일이 아닙니다: {blend_path}"}
 
-    mtime_ns = resolved.stat().st_mtime_ns
+    stat = resolved.stat()
+    size_bytes = stat.st_size
+    mtime_ns = stat.st_mtime_ns
     path_hash = hashlib.sha1(str(resolved).lower().encode("utf-8")).hexdigest()[:16]
     models_cache = cache_dir / "models"
     models_cache.mkdir(parents=True, exist_ok=True)
-    cached_glb = models_cache / f"{path_hash}_{mtime_ns}.glb"
+    cached_glb = models_cache / f"{path_hash}_{size_bytes}_{mtime_ns}.glb"
 
     if cached_glb.is_file():
         return {"ok": True, "glb_path": str(cached_glb), "cached": True}
 
-    blender_exe = find_blender_executable()
+    blender_exe = resolve_blender_executable(custom_path=custom_blender_path)
     if not blender_exe:
         return {
             "ok": False,
-            "error": "[WARN] Blender 실행 파일을 찾을 수 없어 .blend 미리보기 변환을 수행할 수 없습니다. (BLENDER_PATH 확인 또는 [오브젝트 추가]로 직접 반입)",
+            "missing_blender": True,
+            "error": "[WARN] Blender 실행 파일을 찾을 수 없어 .blend 미리보기 변환을 수행할 수 없습니다. [blender.exe 경로 지정] 또는 [오브젝트 추가]를 사용하세요.",
         }
 
-    py_expr = (
-        "import bpy; "
-        f"bpy.ops.wm.open_mainfile(filepath={str(resolved)!r}); "
-        f"bpy.ops.export_scene.gltf(filepath={str(cached_glb)!r}, export_format='GLB')"
-    )
+    export_script_path = models_cache / "export_preview_glb.py"
+    export_script_path.write_text(build_export_preview_glb_script(), encoding="utf-8")
+
     try:
         proc = subprocess.run(
-            [blender_exe, "--background", "--factory-startup", "--python-expr", py_expr],
+            [
+                blender_exe,
+                "--background",
+                str(resolved),
+                "--factory-startup",
+                "--python",
+                str(export_script_path),
+                "--",
+                str(cached_glb),
+            ],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -573,9 +697,12 @@ def convert_blend_to_glb_cached(
         return {"ok": False, "error": f".blend → .glb 변환 실행 실패: {exc}"}
 
     if proc.returncode != 0 or not cached_glb.is_file():
+        stderr_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+        stderr_tail = "\n".join(stderr_lines[-10:])
         return {
             "ok": False,
-            "error": f".blend → .glb 변환 실패 (code={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}",
+            "error": f".blend → .glb 변환 실패 (code={proc.returncode})",
+            "stderr_tail": stderr_tail,
         }
 
-    return {"ok": True, "glb_path": str(cached_glb), "cached": False}
+    return {"ok": True, "glb_path": str(cached_glb), "cached": False, "blender_exe": blender_exe}
