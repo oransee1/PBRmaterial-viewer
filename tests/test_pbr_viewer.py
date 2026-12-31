@@ -371,6 +371,41 @@ class TestPyQtModelTab(unittest.TestCase):
         self.assertIn("meshCount", js)
         self.assertIn("vertexCount", js)
         self.assertIn("[LARGE_SCALE_FBX]", js)
+        self.assertIn("emitModelProgress", js)
+        self.assertIn("[MODEL_PROGRESS]", js)
+        self.assertIn("activeModelRequestId", js)
+
+    def test_progress_bar_request_id_guard_and_error_reset(self) -> None:
+        import os
+        import sys
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        import src.model_tab_widget as mtw
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        with patch.object(mtw, "HAS_WEBENGINE", False):
+            tab = mtw.ModelTabWidget()
+            tab._current_request_id = 5
+
+            # Stale request_id=4 must be ignored
+            tab.handle_model_progress({"request_id": 4, "phase": "parsing", "percent": 60, "message": "old"})
+            self.assertEqual(tab.progress_bar.value(), 0)
+
+            # Indeterminate mode
+            tab.handle_model_progress({"request_id": 5, "phase": "parsing", "percent": 0, "message": "loading", "indeterminate": True})
+            self.assertEqual(tab.progress_bar.minimum(), 0)
+            self.assertEqual(tab.progress_bar.maximum(), 0)
+
+            # Matching request_id updates value deterministically
+            tab.handle_model_progress({"request_id": 5, "phase": "solid_convert", "percent": 75, "message": "solid"})
+            self.assertEqual(tab.progress_bar.maximum(), 100)
+            self.assertEqual(tab.progress_bar.value(), 75)
+
+            # Error resets and hides progress bar
+            tab.handle_model_progress({"request_id": 5, "phase": "error", "percent": 0, "message": "parse failed"})
+            self.assertEqual(tab.progress_bar.value(), 0)
+            self.assertTrue(tab.progress_bar.isHidden())
+        _ = app
 
 
 if __name__ == "__main__":

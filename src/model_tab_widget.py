@@ -9,7 +9,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PyQt6.QtCore import QSettings, Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QSplitter,
     QTableWidget,
@@ -58,13 +59,23 @@ CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
 if HAS_WEBENGINE:
 
     class _ModelWebPage(QWebEnginePage):
-        """Captures [LARGE_SCALE_FBX] console messages from the 3D viewport."""
+        """Captures [LARGE_SCALE_FBX] and [MODEL_PROGRESS] console messages from the 3D viewport."""
 
-        def __init__(self, parent: QWidget, on_large_scale) -> None:  # type: ignore[no-untyped-def]
+        def __init__(self, parent: QWidget, on_large_scale, on_progress=None) -> None:  # type: ignore[no-untyped-def]
             super().__init__(parent)
             self._on_large_scale = on_large_scale
+            self._on_progress = on_progress
 
         def javaScriptConsoleMessage(self, level, message: str, lineNumber: int, sourceID: str) -> None:  # type: ignore[override]
+            if "[MODEL_PROGRESS]" in message and self._on_progress is not None:
+                raw_json = message.split("[MODEL_PROGRESS]", 1)[1].strip()
+                try:
+                    payload = json.loads(raw_json)
+                    if isinstance(payload, dict):
+                        self._on_progress(payload)
+                except json.JSONDecodeError:
+                    pass
+                return
             if "[LARGE_SCALE_FBX]" in message and self._on_large_scale is not None:
                 self._on_large_scale(message.replace("[LARGE_SCALE_FBX]", "").strip())
             super().javaScriptConsoleMessage(level, message, lineNumber, sourceID)
@@ -112,6 +123,7 @@ class ModelTabWidget(QWidget):
         self._blender_version: str = ""
         self._convert_worker: Optional[BlendConvertWorker] = None
         self._active_workers: set[BlendConvertWorker] = set()
+        self._current_request_id: int = 0
 
         self._init_ui()
         self._load_settings()
@@ -162,13 +174,17 @@ class ModelTabWidget(QWidget):
         center_layout.setContentsMargins(0, 0, 0, 0)
         if HAS_WEBENGINE:
             self.web_view = QWebEngineView()
-            page = _ModelWebPage(self.web_view, on_large_scale=self._on_large_scale_detected)
+            page = _ModelWebPage(
+                self.web_view,
+                on_large_scale=self._on_large_scale_detected,
+                on_progress=self.handle_model_progress,
+            )
             self.web_view.setPage(page)
             profile = page.profile()
             profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
             self.web_view.loadFinished.connect(self._on_web_load_finished)
             self.web_view.setUrl(QUrl(self._viewer_url))
-            center_layout.addWidget(self.web_view)
+            center_layout.addWidget(self.web_view, 1)
         else:
             self.web_view = None
             self.preview_fallback_label = QLabel(
@@ -176,7 +192,14 @@ class ModelTabWidget(QWidget):
             )
             self.preview_fallback_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.preview_fallback_label.setWordWrap(True)
-            center_layout.addWidget(self.preview_fallback_label)
+            center_layout.addWidget(self.preview_fallback_label, 1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("%p% — 대기 중")
+        self.progress_bar.hide()
+        center_layout.addWidget(self.progress_bar)
         splitter.addWidget(center_box)
 
         # Right: inspector + bottom action buttons
@@ -422,7 +445,12 @@ class ModelTabWidget(QWidget):
             self.web_view.page().runJavaScript(self._pending_preview_js)
             self._pending_preview_js = None
 
-    def _build_preview_payload(self, asset: ModelAsset, override_glb_path: Optional[str] = None) -> Dict[str, object]:
+    def _build_preview_payload(
+        self,
+        asset: ModelAsset,
+        override_glb_path: Optional[str] = None,
+        request_id: int = 0,
+    ) -> Dict[str, object]:
         if override_glb_path:
             glb_file = Path(override_glb_path)
             token = base64.urlsafe_b64encode(str(glb_file.parent).encode("utf-8")).decode("ascii").rstrip("=")
@@ -433,6 +461,7 @@ class ModelTabWidget(QWidget):
             data["preview_mode"] = "direct"
             data["preview_url"] = preview_url
             data["mtl_url"] = mtl_url
+            data["request_id"] = request_id
             return data
 
         token = base64.urlsafe_b64encode(asset.folder_path.encode("utf-8")).decode("ascii").rstrip("=")
@@ -449,7 +478,39 @@ class ModelTabWidget(QWidget):
         data = asset.to_dict()
         data["preview_url"] = preview_url
         data["mtl_url"] = mtl_url
+        data["request_id"] = request_id
         return data
+
+    def handle_model_progress(self, data: Dict[str, object]) -> None:
+        """Update QProgressBar from viewer progress events if request_id matches."""
+        req_id = data.get("request_id")
+        if req_id is not None and int(req_id) != self._current_request_id:
+            return
+
+        phase = str(data.get("phase", ""))
+        msg = str(data.get("message", ""))
+        indeterminate = bool(data.get("indeterminate", False))
+        percent = int(data.get("percent", 0))
+
+        if phase == "error":
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.progress_bar.hide()
+            if msg:
+                self.append_log(f"[WARN] 로드 실패: {msg}")
+            return
+
+        self.progress_bar.show()
+        if indeterminate:
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat(msg or "로딩 중...")
+        else:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(max(0, min(100, percent)))
+            self.progress_bar.setFormat(f"%p% — {msg}" if msg else "%p%")
+
+        if phase == "done" or percent >= 100:
+            QTimer.singleShot(1200, self.progress_bar.hide)
 
     def _run_web_js(self, js: str) -> None:
         if self.web_view is None:
@@ -460,7 +521,23 @@ class ModelTabWidget(QWidget):
             self._pending_preview_js = js
 
     def _sync_web_preview(self, asset: Optional[ModelAsset], override_glb_path: Optional[str] = None) -> None:
+        if override_glb_path is None:
+            self._current_request_id += 1
+            if asset is None:
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(0)
+                self.progress_bar.hide()
+            else:
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(0)
+                self.progress_bar.setFormat(f"%p% — {asset.filename} 준비 중...")
+                self.progress_bar.show()
+
+        req_id = self._current_request_id
+
         if asset is not None and asset.ext == ".blend" and override_glb_path is None:
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat(".blend → .glb 변환 중...")
             self.append_log(f"미리보기 변환 중... ({asset.filename})")
             self._run_web_js(
                 f"window.setModelStatusFromQt && window.setModelStatusFromQt({json.dumps(asset.filename)}, {json.dumps('.blend → .glb 미리보기 변환 중...')});"
@@ -481,7 +558,7 @@ class ModelTabWidget(QWidget):
             js = "window.clearModelFromQt && window.clearModelFromQt();"
         else:
             payload_json = json.dumps(
-                self._build_preview_payload(asset, override_glb_path=override_glb_path),
+                self._build_preview_payload(asset, override_glb_path=override_glb_path, request_id=req_id),
                 ensure_ascii=False,
             )
             js = f"window.previewModelFromQt && window.previewModelFromQt({payload_json});"
@@ -491,6 +568,9 @@ class ModelTabWidget(QWidget):
         if self._selected is None or self._selected.file_path != blend_path_str:
             return
         if not res.get("ok"):
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.progress_bar.hide()
             err = str(res.get("error", ".blend 변환 실패"))
             self.append_log(f"[WARN] {err}")
             stderr_tail = str(res.get("stderr_tail", "")).strip()

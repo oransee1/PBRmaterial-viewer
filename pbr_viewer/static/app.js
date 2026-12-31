@@ -537,7 +537,11 @@ function isBlackOrEmptyMaterial(mat) {
   return false;
 }
 
-function normalizeLoadedModel(rootObj) {
+function normalizeLoadedModel(rootObj, reqId = activeModelRequestId) {
+  if (reqId !== activeModelRequestId) return;
+  const fileName = state.modelTab.selected?.filename || "";
+  emitModelProgress(reqId, fileName, "solid_convert", 75, "메시 순회 및 솔리드 폴백 적용 중...");
+
   // Always start in solid mode on model load
   state.modelTab.wireframe = false;
   el.toggleWireBtn.classList.remove("active");
@@ -617,6 +621,7 @@ function normalizeLoadedModel(rootObj) {
     }
   });
   applyModelWireframe(false);
+  emitModelProgress(reqId, fileName, "framing", 90, "바운딩 박스 및 카메라 프레이밍 중...");
 
   frameCameraToBox(updatedBox);
 
@@ -629,10 +634,54 @@ function normalizeLoadedModel(rootObj) {
     console.info(`[LARGE_SCALE_FBX] ${state.modelTab.sizeMetersText}`);
   }
   el.vpMatMeta.textContent = `${state.modelTab.selected?.ext?.toUpperCase() || ""} · ${state.modelTab.sizeMetersText} · meshes=${meshCount}, verts=${vertexCount}${scaleHint}`;
+  emitModelProgress(reqId, fileName, "done", 100, `로드 완료 (meshes=${meshCount}, verts=${vertexCount})`);
+}
+
+let activeModelRequestId = 0;
+
+function emitModelProgress(requestId, fileName, phase, percent, message, indeterminate = false) {
+  if (requestId !== activeModelRequestId) return;
+  const rounded = Math.max(0, Math.min(100, Math.round(percent)));
+  if (phase !== "done" && phase !== "error") {
+    el.vpLoading.textContent = indeterminate ? `${message}` : `${message} (${rounded}%)`;
+  }
+  console.info(
+    "[MODEL_PROGRESS]" +
+      JSON.stringify({
+        type: "model_load_progress",
+        request_id: requestId,
+        fileName,
+        phase,
+        percent: rounded,
+        message,
+        indeterminate,
+      })
+  );
+}
+
+function loadWithProgress(loader, url, reqId, fileName) {
+  return new Promise((resolve, reject) => {
+    loader.load(
+      url,
+      (result) => resolve(result),
+      (evt) => {
+        if (reqId !== activeModelRequestId) return;
+        if (evt && evt.lengthComputable && evt.total > 0) {
+          const pct = Math.min(70, (evt.loaded / evt.total) * 70);
+          emitModelProgress(reqId, fileName, "parsing", pct, "모델 다운로드/파싱 중...", false);
+        } else {
+          emitModelProgress(reqId, fileName, "parsing", 35, "모델 다운로드/파싱 중...", true);
+        }
+      },
+      (err) => reject(err)
+    );
+  });
 }
 
 async function loadModelToViewport(modelAsset) {
   if (!modelAsset) return;
+  const reqId = modelAsset.request_id || ++activeModelRequestId;
+  activeModelRequestId = reqId;
   clearModelGroup();
   el.vpMatTitle.textContent = modelAsset.filename;
   el.vpMatMeta.textContent = `${modelAsset.ext.toUpperCase()} 모델 로딩 중...`;
@@ -641,28 +690,33 @@ async function loadModelToViewport(modelAsset) {
 
   if (modelAsset.preview_mode === "blender_only" || !modelAsset.preview_url) {
     el.vpMatMeta.textContent = "USD 포맷 — 웹 뷰어 미리보기 미지원 (Blender 직접 반입 가능)";
+    emitModelProgress(reqId, modelAsset.filename, "done", 100, "USD 안내 표시 완료");
     return;
   }
 
   el.vpLoading.textContent = modelAsset.ext === ".blend" ? ".blend → .glb 변환 및 로딩 중..." : "3D 모델 로딩 중...";
   el.vpLoading.classList.remove("hidden");
+  emitModelProgress(reqId, modelAsset.filename, "parsing", 5, "모델 로딩 시작...");
 
   try {
     if (modelAsset.ext === ".blend") {
       const resp = await fetch(modelAsset.preview_url);
+      if (reqId !== activeModelRequestId) return;
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
         throw new Error(errData.error || `.blend 변환 실패 (${resp.status})`);
       }
       const buf = await resp.arrayBuffer();
+      if (reqId !== activeModelRequestId) return;
+      emitModelProgress(reqId, modelAsset.filename, "parsing", 65, ".glb 파싱 중...");
       const gltf = await gltfLoader.parseAsync(buf, "");
-      normalizeLoadedModel(gltf.scene);
+      normalizeLoadedModel(gltf.scene, reqId);
     } else if (modelAsset.format_group === "glb") {
-      const gltf = await gltfLoader.loadAsync(modelAsset.preview_url);
-      normalizeLoadedModel(gltf.scene);
+      const gltf = await loadWithProgress(gltfLoader, modelAsset.preview_url, reqId, modelAsset.filename);
+      normalizeLoadedModel(gltf.scene, reqId);
     } else if (modelAsset.format_group === "fbx") {
-      const fbx = await fbxLoader.loadAsync(modelAsset.preview_url);
-      normalizeLoadedModel(fbx);
+      const fbx = await loadWithProgress(fbxLoader, modelAsset.preview_url, reqId, modelAsset.filename);
+      normalizeLoadedModel(fbx, reqId);
     } else if (modelAsset.format_group === "obj") {
       if (modelAsset.mtl_url) {
         const mtlBase = modelAsset.mtl_url.substring(0, modelAsset.mtl_url.lastIndexOf("/") + 1);
@@ -673,15 +727,19 @@ async function loadModelToViewport(modelAsset) {
       } else {
         objLoader.setMaterials(null);
       }
-      const obj = await objLoader.loadAsync(modelAsset.preview_url);
-      normalizeLoadedModel(obj);
+      const obj = await loadWithProgress(objLoader, modelAsset.preview_url, reqId, modelAsset.filename);
+      normalizeLoadedModel(obj, reqId);
     }
   } catch (err) {
+    if (reqId !== activeModelRequestId) return;
     console.error("Model load error:", err);
     el.vpMatMeta.textContent = `파싱 실패 (meshCount=0): ${err.message} — [오브젝트 추가] 또는 bpy 스크립트 클립보드 복사 사용`;
     appendModelLog(`[WARN] 미리보기 실패: ${err.message}`, true);
+    emitModelProgress(reqId, modelAsset.filename, "error", 0, err.message || "파싱 실패");
   } finally {
-    el.vpLoading.classList.add("hidden");
+    if (reqId === activeModelRequestId) {
+      el.vpLoading.classList.add("hidden");
+    }
   }
 }
 
