@@ -360,6 +360,7 @@ class TestPyQtModelTab(unittest.TestCase):
                 self.assertIn("progress_dialog_shown", tab.log_box.toPlainText())
                 self.assertTrue(tab.progress_dialog.isVisible())
                 tab.progress_dialog.close()
+                tab.shutdown()
         _ = app
 
     def test_app_js_has_dynamic_clipping_and_diagnostics(self) -> None:
@@ -477,6 +478,17 @@ class TestPyQtModelTab(unittest.TestCase):
         self.assertIn("syncWheelMode", js)
         self.assertIn("[OBJECT_OFFSET]", js)
         _ = app
+
+    def test_assimp_fbx_converter_available_and_handles_invalid(self) -> None:
+        from pbr_viewer.blender_bridge import convert_fbx_to_glb_cached
+        import assimp_py  # noqa: F401
+        import trimesh  # noqa: F401
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "empty.fbx"
+            bad.write_bytes(b"not-a-valid-fbx")
+            res = convert_fbx_to_glb_cached(bad, Path(tmp) / "cache")
+            self.assertFalse(res["ok"])
 
 
 if __name__ == "__main__":

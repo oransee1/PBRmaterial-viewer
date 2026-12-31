@@ -46,6 +46,7 @@ except ImportError:
 from pbr_viewer.blender_bridge import (
     build_blender_object_import_script,
     convert_blend_to_glb_cached,
+    convert_fbx_to_glb_cached,
     extract_blend_preview_png,
     get_blender_version,
     resolve_blender_executable,
@@ -116,6 +117,21 @@ class BlendConvertWorker(QThread):
         self.finished_result.emit(str(self._blend_path), res)
 
 
+class FbxConvertWorker(QThread):
+    """Background worker to convert .fbx -> .glb using native C++ Assimp."""
+
+    finished_result = pyqtSignal(str, dict)
+
+    def __init__(self, fbx_path: Path, cache_dir: Path) -> None:
+        super().__init__()
+        self._fbx_path = fbx_path
+        self._cache_dir = cache_dir
+
+    def run(self) -> None:
+        res = convert_fbx_to_glb_cached(self._fbx_path, self._cache_dir)
+        self.finished_result.emit(str(self._fbx_path), res)
+
+
 class ModelTabWidget(QWidget):
     """PyQt6 [모델] tab widget managing local 3D model scan, preview, and import options."""
 
@@ -133,8 +149,8 @@ class ModelTabWidget(QWidget):
         self._pending_preview_js: Optional[str] = None
         self._blender_exe: Optional[str] = None
         self._blender_version: str = ""
-        self._convert_worker: Optional[BlendConvertWorker] = None
-        self._active_workers: set[BlendConvertWorker] = set()
+        self._convert_worker: Optional[QThread] = None
+        self._active_workers: set[QThread] = set()
         self._current_request_id: int = 0
         self._wheel_drag_mode: str = "object"
         self._object_offset: List[float] = [0.0, 0.0, 0.0]
@@ -592,8 +608,13 @@ class ModelTabWidget(QWidget):
         else:
             self._pending_preview_js = js
 
-    def _sync_web_preview(self, asset: Optional[ModelAsset], override_glb_path: Optional[str] = None) -> None:
-        if override_glb_path is None:
+    def _sync_web_preview(
+        self,
+        asset: Optional[ModelAsset],
+        override_glb_path: Optional[str] = None,
+        skip_fbx_convert: bool = False,
+    ) -> None:
+        if override_glb_path is None and not skip_fbx_convert:
             self._current_request_id += 1
             if asset is None:
                 self.progress_bar.setRange(0, 100)
@@ -614,6 +635,21 @@ class ModelTabWidget(QWidget):
                     )
 
         req_id = self._current_request_id
+
+        if asset is not None and asset.ext == ".fbx" and override_glb_path is None and not skip_fbx_convert:
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat("Assimp .fbx → .glb 고속 변환 중...")
+            self.progress_dialog.update_progress(req_id, 25, "Assimp C++ 고속 변환 중...", indeterminate=True)
+            self._run_web_js(
+                f"window.setModelStatusFromQt && window.setModelStatusFromQt({json.dumps(asset.filename)}, {json.dumps('Assimp C++ .fbx → .glb 고속 변환 중...')});"
+            )
+            worker = FbxConvertWorker(Path(asset.file_path), CACHE_DIR)
+            self._convert_worker = worker
+            self._active_workers.add(worker)
+            worker.finished_result.connect(self._on_fbx_converted)
+            worker.finished.connect(lambda w=worker: self._active_workers.discard(w))
+            worker.start()
+            return
 
         if asset is not None and asset.ext == ".blend" and override_glb_path is None:
             self.progress_bar.setRange(0, 0)
@@ -644,6 +680,20 @@ class ModelTabWidget(QWidget):
             js = f"window.previewModelFromQt && window.previewModelFromQt({payload_json});"
         self._run_web_js(js)
 
+    def _on_fbx_converted(self, fbx_path_str: str, res: Dict[str, object]) -> None:
+        if self._selected is None or self._selected.file_path != fbx_path_str:
+            return
+        if not res.get("ok"):
+            err = str(res.get("error", "Assimp 변환 실패"))
+            self.append_log(f"[WARN] {err} — 기본 FBXLoader로 폴백합니다.")
+            self._sync_web_preview(self._selected, skip_fbx_convert=True)
+            return
+        glb_path = str(res["glb_path"])
+        tag = "캐시 히트" if res.get("cached") else "Assimp 고속 변환 완료"
+        self.append_log(f"[OK] .fbx → .glb {tag}: {Path(glb_path).name}")
+        self.progress_dialog.update_progress(self._current_request_id, 65, "GLB 3D 뷰포트 로딩 중...")
+        self._sync_web_preview(self._selected, override_glb_path=glb_path)
+
     def _on_blend_converted(self, blend_path_str: str, res: Dict[str, object]) -> None:
         if self._selected is None or self._selected.file_path != blend_path_str:
             return
@@ -652,6 +702,7 @@ class ModelTabWidget(QWidget):
             self.progress_bar.setValue(0)
             self.progress_bar.hide()
             err = str(res.get("error", ".blend 변환 실패"))
+            self.progress_dialog.mark_error(self._current_request_id, err)
             self.append_log(f"[WARN] {err}")
             stderr_tail = str(res.get("stderr_tail", "")).strip()
             if stderr_tail:

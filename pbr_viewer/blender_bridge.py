@@ -722,3 +722,65 @@ def convert_blend_to_glb_cached(
         }
 
     return {"ok": True, "glb_path": str(cached_glb), "cached": False, "blender_exe": blender_exe}
+
+
+def convert_fbx_to_glb_cached(fbx_path: Path, cache_dir: Path) -> Dict[str, Any]:
+    """Fast native C++ (assimp_py + trimesh) .fbx -> .glb converter with mtime_ns cache."""
+    resolved = fbx_path.resolve()
+    if not resolved.is_file() or resolved.suffix.lower() != ".fbx":
+        return {"ok": False, "error": f"유효한 .fbx 파일이 아닙니다: {fbx_path}"}
+
+    stat = resolved.stat()
+    size_bytes = stat.st_size
+    mtime_ns = stat.st_mtime_ns
+    path_hash = hashlib.sha1(str(resolved).lower().encode("utf-8")).hexdigest()[:16]
+    models_cache = cache_dir / "models"
+    models_cache.mkdir(parents=True, exist_ok=True)
+    cached_glb = models_cache / f"{path_hash}_{size_bytes}_{mtime_ns}_fbx.glb"
+
+    if cached_glb.is_file():
+        return {"ok": True, "glb_path": str(cached_glb), "cached": True}
+
+    try:
+        import assimp_py
+        import numpy as np
+        import trimesh
+    except ImportError as exc:
+        return {"ok": False, "error": f"assimp-py/trimesh 미설치: {exc}"}
+
+    try:
+        flags = (
+            assimp_py.Process_Triangulate
+            | assimp_py.Process_PreTransformVertices
+            | assimp_py.Process_GenNormals
+            | assimp_py.Process_JoinIdenticalVertices
+        )
+        ai_scene = assimp_py.import_file(str(resolved), flags)
+        t_scene = trimesh.Scene()
+        for idx, m in enumerate(ai_scene.meshes):
+            verts = np.asarray(m.vertices, dtype=np.float32)
+            if verts.ndim != 2 or len(verts) == 0:
+                continue
+            raw_idx = np.asarray(m.indices, dtype=np.uint32).reshape(-1, 3)
+            if len(raw_idx) == 0:
+                continue
+            normals = np.asarray(m.normals, dtype=np.float32) if m.normals else None
+            if normals is not None and len(normals) != len(verts):
+                normals = None
+            mesh = trimesh.Trimesh(
+                vertices=verts,
+                faces=raw_idx,
+                vertex_normals=normals,
+                process=False,
+            )
+            node_name = (m.name or f"mesh_{idx}").strip() or f"mesh_{idx}"
+            t_scene.add_geometry(mesh, node_name=f"{node_name}_{idx}")
+
+        if len(t_scene.geometry) == 0:
+            return {"ok": False, "error": "FBX 내 유효한 삼각형 메시가 없습니다."}
+
+        glb_bytes = t_scene.export(file_type="glb")
+        cached_glb.write_bytes(glb_bytes)
+        return {"ok": True, "glb_path": str(cached_glb), "cached": False}
+    except Exception as exc:
+        return {"ok": False, "error": f"Assimp FBX → GLB 변환 실패: {exc}"}
