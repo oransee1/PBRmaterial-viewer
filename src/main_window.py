@@ -6,6 +6,7 @@ import sys
 from typing import Any, Dict, Optional
 
 from PyQt6.QtCore import QCoreApplication, Qt, QUrl
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QApplication,
     QLabel,
@@ -40,6 +41,7 @@ class MainWindow(QMainWindow):
             self.material_web = QWebEngineView()
             profile = self.material_web.page().profile()
             profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
+            self.material_web.page().setBackgroundColor(QColor("#111317"))
             self.material_web.setUrl(QUrl(f"{base_url}/?embed=qt&tab=material"))
             mat_layout.addWidget(self.material_web)
         else:

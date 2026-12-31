@@ -794,6 +794,14 @@ async function loadModelToViewport(modelAsset) {
     return;
   }
 
+  const MAX_BROWSER_PREVIEW_BYTES = 150 * 1024 * 1024;
+  if (modelAsset.size_bytes && modelAsset.size_bytes > MAX_BROWSER_PREVIEW_BYTES) {
+    const mb = (modelAsset.size_bytes / (1024 * 1024)).toFixed(1);
+    el.vpMatMeta.textContent = `초대용량 파일(${mb} MB) — 브라우저 메모리 보호를 위해 자동 미리보기 생략 ([오브젝트 추가]로 직접 반입 가능)`;
+    emitModelProgress(reqId, modelAsset.filename, "done", 100, `대용량(${mb} MB) — 직접 반입 권장`);
+    return;
+  }
+
   el.vpLoading.textContent = modelAsset.ext === ".blend" ? ".blend → .glb 변환 및 로딩 중..." : "3D 모델 로딩 중...";
   el.vpLoading.classList.remove("hidden");
   emitModelProgress(reqId, modelAsset.filename, "parsing", 0, "모델 로딩 시작...");

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -198,9 +198,11 @@ class ModelTabWidget(QWidget):
                 on_offset=self._on_object_offset_changed,
             )
             self.web_view.setPage(page)
+            page.setBackgroundColor(QColor("#111317"))
             profile = page.profile()
             profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
             self.web_view.loadFinished.connect(self._on_web_load_finished)
+            self.web_view.renderProcessTerminated.connect(self._on_render_process_terminated)
             self.web_view.setUrl(QUrl(self._viewer_url))
             center_layout.addWidget(self.web_view, 1)
         else:
@@ -469,6 +471,14 @@ class ModelTabWidget(QWidget):
             self.lbl_offset.setText(
                 f"{self._object_offset[0]:.2f}, {self._object_offset[1]:.2f}, {self._object_offset[2]:.2f} m"
             )
+
+    def _on_render_process_terminated(self, status, exit_code: int) -> None:  # type: ignore[no-untyped-def]
+        self.progress_bar.hide()
+        self.progress_dialog.close()
+        self.append_log(f"[WARN] 3D 뷰어 렌더러 프로세스 종료(code={exit_code}) — 뷰어를 복구합니다.")
+        if self.web_view is not None:
+            self._web_ready = False
+            self.web_view.setUrl(QUrl(self._viewer_url))
 
     def _on_web_load_finished(self, ok: bool) -> None:
         self._web_ready = ok
